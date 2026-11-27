@@ -287,8 +287,8 @@ fn draw_buffer_text(
             let px = origin_x + u32::from(x) * metrics.cell_width;
             let py = origin_y + u32::from(y) * metrics.cell_height;
 
-            if let Some(pattern) = braille_pattern(symbol) {
-                draw_braille_cell(image, px, py, metrics, fg, pattern);
+            if let Some(pattern) = quadrant_pattern(symbol) {
+                draw_quadrant_cell(image, px, py, metrics, fg, pattern);
                 continue;
             }
 
@@ -321,17 +321,24 @@ fn draw_buffer_text(
     }
 }
 
-fn braille_pattern(symbol: &str) -> Option<u8> {
+/// The four quadrants a quadrant glyph fills, row-major: top-left, top-right,
+/// bottom-left, bottom-right. The chart draws its line with quadrants and the heatmap's
+/// top level is a full block, so filling these here keeps strokes solid across cell
+/// boundaries instead of showing the font's own spacing.
+fn quadrant_pattern(symbol: &str) -> Option<u8> {
     let mut chars = symbol.chars();
     let ch = chars.next()?;
-    if chars.next().is_some() || !('\u{2800}'..='\u{28ff}').contains(&ch) {
+    if chars.next().is_some() {
         return None;
     }
 
-    Some((ch as u32 - 0x2800) as u8)
+    ratatui::symbols::pixel::QUADRANTS
+        .iter()
+        .position(|&quadrant| quadrant == ch)
+        .map(|index| index as u8)
 }
 
-fn draw_braille_cell(
+fn draw_quadrant_cell(
     image: &mut RgbaImage,
     x: u32,
     y: u32,
@@ -339,24 +346,28 @@ fn draw_braille_cell(
     color: Rgba<u8>,
     pattern: u8,
 ) {
-    const DOT_BITS: [[u8; 2]; 4] = [[0, 3], [1, 4], [2, 5], [6, 7]];
-
-    let dot_size = metrics.cell_width.div_ceil(5).clamp(2, 3);
-    for (row, bits) in DOT_BITS.iter().enumerate() {
-        for (column, bit) in bits.iter().enumerate() {
-            if pattern & (1u8 << *bit) == 0 {
+    let left = metrics.cell_width / 2;
+    let top = metrics.cell_height / 2;
+    for row in 0..2u32 {
+        for column in 0..2u32 {
+            if pattern & (1 << (column + row * 2)) == 0 {
                 continue;
             }
 
-            let center_x = (2 * column as u32 + 1) * metrics.cell_width / 4;
-            let center_y = (2 * row as u32 + 1) * metrics.cell_height / 8;
             draw_filled_rect_mut(
                 image,
-                ImageRect::at(
-                    (x + center_x.saturating_sub(dot_size / 2)) as i32,
-                    (y + center_y.saturating_sub(dot_size / 2)) as i32,
-                )
-                .of_size(dot_size, dot_size),
+                ImageRect::at((x + column * left) as i32, (y + row * top) as i32).of_size(
+                    if column == 0 {
+                        left
+                    } else {
+                        metrics.cell_width - left
+                    },
+                    if row == 0 {
+                        top
+                    } else {
+                        metrics.cell_height - top
+                    },
+                ),
                 color,
             );
         }
@@ -514,15 +525,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_single_braille_symbols() {
-        assert_eq!(braille_pattern("\u{2800}"), Some(0));
-        assert_eq!(braille_pattern("\u{2801}"), Some(1));
-        assert_eq!(braille_pattern("\u{28ff}"), Some(u8::MAX));
-        assert_eq!(braille_pattern("a"), None);
-        assert_eq!(braille_pattern("\u{2801}x"), None);
-    }
-
-    #[test]
     fn the_trim_drops_the_frame_and_keeps_every_content_row() {
         // The rule above the content and the hint row below it are the frame: they go.
         // The last line of the content is not a frame row, so it stays.
@@ -552,31 +554,35 @@ mod tests {
     }
 
     #[test]
-    fn keeps_braille_row_pitch_across_cell_boundaries() {
+    fn quadrant_glyphs_fill_exact_cells_so_the_line_joins() {
+        assert_eq!(quadrant_pattern("█"), Some(0b1111));
+        assert_eq!(quadrant_pattern("▀"), Some(0b0011));
+        assert_eq!(quadrant_pattern("▄"), Some(0b1100));
+        assert_eq!(quadrant_pattern("▚"), Some(0b1001));
+        assert!(quadrant_pattern("░").is_none());
+        assert!(quadrant_pattern("▀▀").is_none());
+
         let metrics = Metrics {
             scale: PxScale::from(1.0),
-            cell_width: 14,
-            cell_height: 28,
+            cell_width: 6,
+            cell_height: 8,
             glyph_x_offset: 0,
             line_top_padding: 0,
         };
-        let mut image = RgbaImage::new(metrics.cell_width, metrics.cell_height * 2);
         let color = Rgba([255, 255, 255, 255]);
+        let mut image = RgbaImage::new(metrics.cell_width, metrics.cell_height);
 
-        draw_braille_cell(&mut image, 0, 0, &metrics, color, u8::MAX);
-        draw_braille_cell(&mut image, 0, metrics.cell_height, &metrics, color, u8::MAX);
+        draw_quadrant_cell(&mut image, 0, 0, &metrics, color, 0b0011);
+        draw_quadrant_cell(&mut image, 0, 0, &metrics, color, 0b1100);
 
-        let sample_x = metrics.cell_width / 4;
-        let mut run_starts = Vec::new();
-        let mut in_dot = false;
-        for y in 0..image.height() {
-            let filled = image.get_pixel(sample_x, y)[3] != 0;
-            if filled && !in_dot {
-                run_starts.push(y);
-            }
-            in_dot = filled;
-        }
+        assert!(
+            image.pixels().all(|pixel| pixel[3] == 255),
+            "top and bottom halves cover the cell with no seam"
+        );
 
-        assert_eq!(run_starts, vec![2, 9, 16, 23, 30, 37, 44, 51]);
+        let mut top_only = RgbaImage::new(metrics.cell_width, metrics.cell_height);
+        draw_quadrant_cell(&mut top_only, 0, 0, &metrics, color, 0b0011);
+        assert!(top_only.get_pixel(0, metrics.cell_height / 2 - 1)[3] == 255);
+        assert!(top_only.get_pixel(0, metrics.cell_height / 2)[3] == 0);
     }
 }

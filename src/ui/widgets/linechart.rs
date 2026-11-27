@@ -51,7 +51,9 @@ pub fn render_chart(frame: &mut Frame<'_>, area: Rect, chart: &ModelChartData, t
         .map(|series| {
             Dataset::default()
                 .name(series.model_id.clone())
-                .marker(symbols::Marker::Braille)
+                // Quadrants join into a solid stroke; braille's separated dots do not
+                // read as a line at terminal size.
+                .marker(symbols::Marker::Quadrant)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(theme.series_color(series.palette_index)))
                 .data(&series.points)
@@ -162,7 +164,70 @@ fn place_date_labels(labels: &[String], graph_width: u16) -> Vec<(u16, String)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{graph_rows_for, place_date_labels};
+    use super::{graph_rows_for, place_date_labels, render_chart};
+    use crate::analytics::model_stats::{ModelChartData, ModelChartSeries};
+    use crate::ui::theme::Theme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn sample_chart() -> ModelChartData {
+        let points = |value: &dyn Fn(usize) -> f64| {
+            (0..30)
+                .map(|day| (day as f64, value(day)))
+                .collect::<Vec<_>>()
+        };
+        ModelChartData {
+            x_bounds: [0.0, 29.0],
+            y_bounds: [0.0, 300.0],
+            x_labels: (0..30).map(|day| format!("Nov {}", day + 1)).collect(),
+            series: vec![
+                ModelChartSeries {
+                    model_id: "steady".to_string(),
+                    palette_index: 0,
+                    points: points(&|_| 210.0),
+                },
+                ModelChartSeries {
+                    model_id: "burst".to_string(),
+                    palette_index: 1,
+                    points: points(&|day| {
+                        if day < 8 {
+                            day as f64 * 26.0
+                        } else {
+                            (300.0 - (day as f64 - 8.0) * 14.0).max(0.0)
+                        }
+                    }),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_chart_draws_a_line_instead_of_a_trail_of_dots() {
+        let theme = Theme::builtin_dark();
+        let mut terminal = Terminal::new(TestBackend::new(70, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &sample_chart(), &theme))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(
+            !text
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch)),
+            "the chart still draws braille dots: {text:?}"
+        );
+        assert!(
+            text.chars()
+                .any(|ch| { ch != ' ' && ratatui::symbols::pixel::QUADRANTS.contains(&ch) }),
+            "the line must be drawn with solid quadrant blocks: {text:?}"
+        );
+    }
 
     fn labels(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
