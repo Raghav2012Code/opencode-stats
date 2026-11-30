@@ -4,6 +4,8 @@
 //! y ticks by integer division, so their spacing comes out uneven. Both label rows are
 //! therefore drawn here: y ticks on exact rows, and date labels under the points they name.
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
@@ -45,10 +47,28 @@ pub fn render_chart(frame: &mut Frame<'_>, area: Rect, chart: &ModelChartData, t
         return;
     }
 
+    // Ratatui divides by `x_bounds[1] - x_bounds[0]`, so a zero-width span drops
+    // every point; widen it to 1.0. `GraphType::Line` also needs >= 2 points, so a
+    // lone day stretches across the axis span.
+    let x_bounds = if chart.x_bounds[1] > chart.x_bounds[0] {
+        chart.x_bounds
+    } else {
+        [chart.x_bounds[0], chart.x_bounds[0] + 1.0]
+    };
+    let expanded_points: Vec<Cow<'_, [(f64, f64)]>> = chart
+        .series
+        .iter()
+        .map(|series| match series.points.as_slice() {
+            [(_x, y)] => Cow::Owned(vec![(x_bounds[0], *y), (x_bounds[1], *y)]),
+            points => Cow::Borrowed(points),
+        })
+        .collect();
+
     let datasets = chart
         .series
         .iter()
-        .map(|series| {
+        .zip(expanded_points.iter())
+        .map(|(series, points)| {
             Dataset::default()
                 .name(series.model_id.clone())
                 // Quadrants join into a solid stroke; braille's separated dots do not
@@ -56,13 +76,13 @@ pub fn render_chart(frame: &mut Frame<'_>, area: Rect, chart: &ModelChartData, t
                 .marker(symbols::Marker::Quadrant)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(theme.series_color(series.palette_index)))
-                .data(&series.points)
+                .data(points.as_ref())
         })
         .collect::<Vec<_>>();
 
     // Blank labels keep ratatui's axis line; the real date labels are drawn below.
     let x_axis = Axis::default()
-        .bounds(chart.x_bounds)
+        .bounds(x_bounds)
         .style(Style::default().fg(theme.muted))
         .labels(vec![Line::from(" "), Line::from(" ")])
         .labels_alignment(Alignment::Center);
@@ -259,6 +279,87 @@ mod tests {
         assert!(
             !rows.iter().any(|row| row.trim_start().starts_with("2B")),
             "1.5B must not round up to 2B:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn single_day_chart_renders_visible_series_marks() {
+        let theme = Theme::builtin_dark();
+        let chart = ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, 300.0],
+            x_labels: labels(&["Mar 12", "Mar 12", "Mar 12"]),
+            series: vec![
+                ModelChartSeries {
+                    model_id: "primary".to_string(),
+                    palette_index: 0,
+                    points: vec![(0.0, 210.0)],
+                },
+                ModelChartSeries {
+                    model_id: "secondary".to_string(),
+                    palette_index: 1,
+                    points: vec![(0.0, 105.0)],
+                },
+            ],
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(70, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &chart, &theme))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut drawn_colors = Vec::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if let Some(cell) = buffer.cell((x, y))
+                    && cell.symbol() != " "
+                    && ratatui::symbols::pixel::QUADRANTS
+                        .contains(&cell.symbol().chars().next().unwrap_or(' '))
+                {
+                    drawn_colors.push(cell.fg);
+                }
+            }
+        }
+
+        assert!(
+            drawn_colors.contains(&theme.series_color(0)),
+            "single-day primary series must draw visible marks: {drawn_colors:?}"
+        );
+        assert!(
+            drawn_colors.contains(&theme.series_color(1)),
+            "single-day secondary series must draw visible marks: {drawn_colors:?}"
+        );
+    }
+
+    #[test]
+    fn single_point_chart_with_zero_x_span_still_renders_a_mark() {
+        let theme = Theme::builtin_dark();
+        let chart = ModelChartData {
+            x_bounds: [0.0, 0.0],
+            y_bounds: [0.0, 300.0],
+            x_labels: labels(&["Mar 12", "Mar 12"]),
+            series: vec![ModelChartSeries {
+                model_id: "only".to_string(),
+                palette_index: 0,
+                points: vec![(0.0, 150.0)],
+            }],
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(70, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &chart, &theme))
+            .unwrap();
+
+        let has_mark = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .any(|cell| cell.fg == theme.series_color(0) && cell.symbol() != " ");
+        assert!(
+            has_mark,
+            "zero-span single-point series must still draw a mark"
         );
     }
 
