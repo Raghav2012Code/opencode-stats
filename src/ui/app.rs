@@ -1,11 +1,15 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::stdout;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate};
 use color_eyre::eyre::Result;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::style::{StyledContent, Stylize};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use crossterm::style::Stylize;
 use futures::StreamExt;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::CrosstermBackend;
@@ -28,7 +32,7 @@ use crate::ui::models::{SearchState, render_models, render_providers};
 use crate::ui::overview::render_overview;
 use crate::ui::sessions::render_sessions;
 use crate::ui::share::{ClipboardSink, ShareJob, SystemClipboard, perform_share};
-use crate::ui::theme::{Theme, ThemeKind};
+use crate::ui::theme::Theme;
 use crate::ui::widgets::common::{segment_span, truncate_label};
 use crate::utils::formatting::format_price_summary;
 use crate::utils::pricing::ZeroCostBehavior;
@@ -44,6 +48,8 @@ const STATUS_TTL: Duration = Duration::from_secs(3);
 /// A copy result names a file the user may want to read or open, so it is not the 3-second
 /// flash used for passing notices.
 const SHARE_STATUS_TTL: Duration = Duration::from_secs(10);
+const SHARE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const PAGE_JUMP: isize = 10;
 const TICK_TIME_MS: u16 = 200;
 /// Footer hints as key and action. Drawn in this order and dropped from the right when the
 /// footer is too narrow, so a hint is never cut in half.
@@ -63,6 +69,74 @@ const LOADED_LABEL: &str = "Loaded ";
 struct StatusMessage {
     text: String,
     expires_at: Option<Instant>,
+}
+
+enum HeaderSegment {
+    Tab {
+        label: &'static str,
+        page: Page,
+        active: bool,
+    },
+    Separator(&'static str),
+    Range {
+        label: &'static str,
+        range: TimeRange,
+        active: bool,
+    },
+}
+
+impl HeaderSegment {
+    fn tab(label: &'static str, page: Page, active: bool) -> Self {
+        Self::Tab {
+            label,
+            page,
+            active,
+        }
+    }
+
+    fn range(label: &'static str, range: TimeRange, active: bool) -> Self {
+        Self::Range {
+            label,
+            range,
+            active,
+        }
+    }
+
+    fn display_width(&self) -> usize {
+        match self {
+            Self::Tab { label, .. } | Self::Range { label, .. } => {
+                UnicodeWidthStr::width(*label) + 2
+            }
+            Self::Separator(sep) => UnicodeWidthStr::width(*sep),
+        }
+    }
+}
+
+fn restore_terminal_state(fullscreen: bool) -> Result<()> {
+    let mut first_err: Option<color_eyre::eyre::Report> = None;
+    let mut record = |res: std::io::Result<()>| {
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err.into());
+        }
+    };
+    record(crossterm::execute!(
+        stdout(),
+        crossterm::event::DisableMouseCapture,
+        crossterm::cursor::Show
+    ));
+    if fullscreen {
+        record(crossterm::execute!(
+            stdout(),
+            crossterm::terminal::LeaveAlternateScreen
+        ));
+    }
+    record(crossterm::terminal::disable_raw_mode());
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -197,6 +271,8 @@ pub struct App {
     reload_sender: mpsc::UnboundedSender<crate::db::errors::Result<AppData>>,
     reload_updates: mpsc::UnboundedReceiver<crate::db::errors::Result<AppData>>,
     reload_in_flight: bool,
+    fullscreen: bool,
+    last_render_area: Cell<Rect>,
 }
 
 impl App {
@@ -273,6 +349,8 @@ impl App {
             reload_sender,
             reload_updates,
             reload_in_flight: false,
+            fullscreen: false,
+            last_render_area: Cell::new(Rect::new(0, 0, CONTENT_WIDTH, VIEWPORT_HEIGHT)),
             startup: StartupState::Ready,
         };
 
@@ -332,36 +410,67 @@ impl App {
         self.start_reload();
     }
 
+    /// Runs the dashboard in alternate-screen fullscreen mode instead of an inline viewport.
+    pub fn with_fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+
     pub async fn run(mut self) -> Result<()> {
-        let mut terminal = Self::init_with_options(TerminalOptions {
-            viewport: Viewport::Inline(VIEWPORT_HEIGHT),
-        })?;
+        let viewport = if self.fullscreen {
+            Viewport::Fullscreen
+        } else {
+            Viewport::Inline(VIEWPORT_HEIGHT)
+        };
+        let mut terminal = Self::init_with_options(TerminalOptions { viewport }, self.fullscreen)?;
         let app_result = self.run_loop(&mut terminal).await;
-        Self::restore(&mut terminal)?;
+        let restore_result = Self::restore(&mut terminal, self.fullscreen);
+        self.wait_for_pending_share().await;
+        restore_result?;
         app_result
     }
 
     /// 为什么 ratatui::restore 的 panic hook 默认行为有个 LeaveAlternateScreen ……
-    fn init_with_options(options: TerminalOptions) -> Result<DefaultTerminal> {
+    fn init_with_options(options: TerminalOptions, fullscreen: bool) -> Result<DefaultTerminal> {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             eprintln!("\r\n");
-            if let Err(err) = crossterm::terminal::disable_raw_mode() {
-                eprintln!("Failed to disable raw mode: {err}");
+            if let Err(err) = restore_terminal_state(fullscreen) {
+                eprintln!("Failed to restore terminal state: {err}");
             }
             hook(info);
         }));
         crossterm::terminal::enable_raw_mode()?;
+        if fullscreen
+            && let Err(err) =
+                crossterm::execute!(stdout(), crossterm::terminal::EnterAlternateScreen)
+        {
+            let _ = restore_terminal_state(false);
+            return Err(err.into());
+        }
+        if let Err(err) = crossterm::execute!(stdout(), crossterm::event::EnableMouseCapture) {
+            let _ = restore_terminal_state(fullscreen);
+            return Err(err.into());
+        }
         let backend = CrosstermBackend::new(stdout());
-        let terminal = Terminal::with_options(backend, options)?;
-        Ok(terminal)
+        match Terminal::with_options(backend, options) {
+            Ok(terminal) => Ok(terminal),
+            Err(err) => {
+                let _ = restore_terminal_state(fullscreen);
+                Err(err.into())
+            }
+        }
     }
 
     /// 默认的 ratatui::restore 在 Inline Viewport 下有错误的行为，
     /// 此处重置终端以确保光标和输入状态正确恢复
-    fn restore(terminal: &mut DefaultTerminal) -> Result<()> {
-        terminal.clear()?;
-        crossterm::terminal::disable_raw_mode()?;
+    fn restore(terminal: &mut DefaultTerminal, fullscreen: bool) -> Result<()> {
+        let clear_res = if fullscreen { Ok(()) } else { terminal.clear() };
+        let cursor_res = terminal.show_cursor();
+        let state_res = restore_terminal_state(fullscreen);
+        clear_res?;
+        cursor_res?;
+        state_res?;
         Ok(())
     }
 
@@ -373,39 +482,42 @@ impl App {
         let mut reload_tick = self
             .reload_every
             .map(|every| tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+        let mut dirty = true;
+        let mut last_day = current_local_date();
 
         while !self.should_quit {
-            self.clear_expired_status();
-            terminal.draw(|frame| self.render(frame))?;
+            if self.clear_expired_status() {
+                dirty = true;
+            }
+            if self.handle_day_rollover(&mut last_day, current_local_date()) {
+                dirty = true;
+            }
+            if dirty {
+                terminal.draw(|frame| self.render(frame))?;
+                dirty = false;
+            }
 
             tokio::select! {
                 Some(event) = event_stream.next() => {
                     let event = event?;
-                    if let Event::Key(key) = event && key.kind == KeyEventKind::Press {
-                        self.handle_key(key);
+                    if self.handle_event(event) {
+                        dirty = true;
                     }
                 }
                 Some(pricing) = self.pricing_updates.recv() => {
-                    if let Ok(pricing) = pricing {
-                        self.pricing = pricing;
-                        // New prices invalidate every cached range.
-                        self.snapshot_cache.clear();
-                        self.recompute();
-                        self.set_status("Pricing cache refreshed from models.dev");
-                    } else {
-                        self.set_status(format!(
-                            "Failed to refresh cache from models.dev; {}",
-                            self.pricing.refresh_failure_hint()
-                        ));
+                    if self.handle_pricing_update(pricing) {
+                        dirty = true;
                     }
                 }
                 Some(update) = self.clipboard_updates.recv() => {
                     self.copy_in_progress = false;
                     // The result names a file, so give it longer than a passing notice.
                     self.set_status_for(update, SHARE_STATUS_TTL);
+                    dirty = true;
                 }
                 Some(result) = self.reload_updates.recv() => {
                     self.finish_background_reload(result);
+                    dirty = true;
                 }
                 _ = async {
                     match reload_tick.as_mut() {
@@ -417,6 +529,7 @@ impl App {
                     }
                 } => {
                     self.auto_reload();
+                    dirty = true;
                 }
                 _ = tick.tick() => {}
             }
@@ -424,8 +537,66 @@ impl App {
         Ok(())
     }
 
+    fn handle_pricing_update(&mut self, pricing: Result<PricingCatalog>) -> bool {
+        match pricing {
+            Ok(pricing) => {
+                self.pricing = pricing;
+                // New prices invalidate every cached range.
+                self.snapshot_cache.clear();
+                if matches!(self.startup, StartupState::Ready) {
+                    self.recompute();
+                    self.set_status("Pricing cache refreshed from models.dev");
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => {
+                if matches!(self.startup, StartupState::Ready) {
+                    self.set_status(format!(
+                        "Failed to refresh cache from models.dev; {}",
+                        self.pricing.refresh_failure_hint()
+                    ));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn handle_day_rollover(&mut self, last_day: &mut NaiveDate, today: NaiveDate) -> bool {
+        if today == *last_day {
+            return false;
+        }
+        *last_day = today;
+        if matches!(self.startup, StartupState::Ready) {
+            self.recompute_at(today);
+        }
+        true
+    }
+
+    async fn wait_for_pending_share(&mut self) {
+        if !self.copy_in_progress {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + SHARE_SHUTDOWN_TIMEOUT;
+        while self.copy_in_progress {
+            match tokio::time::timeout_at(deadline, self.clipboard_updates.recv()).await {
+                Ok(Some(_)) => self.copy_in_progress = false,
+                Ok(None) | Err(_) => {
+                    self.copy_in_progress = false;
+                    break;
+                }
+            }
+        }
+    }
+
     fn recompute(&mut self) {
-        let today = current_local_date();
+        self.recompute_at(current_local_date());
+    }
+
+    fn recompute_at(&mut self, today: NaiveDate) {
         self.snapshot = self.cached_snapshot(self.effective_range(), today).clone();
     }
 
@@ -569,6 +740,7 @@ impl App {
     fn render(&self, frame: &mut Frame<'_>) {
         let theme = &self.theme;
         let area = frame.area();
+        self.last_render_area.set(area);
         let area = Rect {
             width: area.width.min(MAX_CONTENT_WIDTH),
             ..area
@@ -688,13 +860,12 @@ impl App {
         }
     }
 
-    fn render_header(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect, theme: &Theme) {
-        let content = area;
-        let mut spans = vec![
-            segment_span("Overview", self.page == Page::Overview, theme),
-            segment_span("Models", self.page == Page::Models, theme),
-            segment_span("Providers", self.page == Page::Providers, theme),
-            segment_span("Sessions", self.page == Page::Sessions, theme),
+    fn header_segments(&self, width: u16) -> Vec<HeaderSegment> {
+        let mut segments = vec![
+            HeaderSegment::tab("Overview", Page::Overview, self.page == Page::Overview),
+            HeaderSegment::tab("Models", Page::Models, self.page == Page::Models),
+            HeaderSegment::tab("Providers", Page::Providers, self.page == Page::Providers),
+            HeaderSegment::tab("Sessions", Page::Sessions, self.page == Page::Sessions),
         ];
         // The overview is all time, so it shows no range selector to click through. The
         // strip lists the ranges the page offers, and is only drawn in full when it fits:
@@ -702,13 +873,9 @@ impl App {
         // label reads as a missing range. A separator keeps the active tab and active
         // range pill visually distinct when both sit side by side.
         if self.page.uses_range() {
-            const SEPARATOR: &str = " │ ";
-            let separator_width = UnicodeWidthStr::width(SEPARATOR);
+            const SEPARATOR_WIDTH: usize = 3;
             let ranges = self.page.range_options();
-            let used: usize = spans
-                .iter()
-                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-                .sum();
+            let used: usize = segments.iter().map(HeaderSegment::display_width).sum();
             // `segment_span` renders one space either side of the label.
             let needed: usize = ranges
                 .iter()
@@ -716,29 +883,52 @@ impl App {
                 .sum();
             let active_needed = UnicodeWidthStr::width(self.range.short_label()) + 2;
 
-            if used + separator_width + needed <= area.width as usize {
-                spans.push(ratatui::text::Span::styled(SEPARATOR, theme.muted_style()));
+            if used + SEPARATOR_WIDTH + needed <= width as usize {
+                segments.push(HeaderSegment::Separator(" │ "));
                 for &range in ranges {
-                    spans.push(segment_span(
+                    segments.push(HeaderSegment::range(
                         range.short_label(),
+                        range,
                         self.range == range,
-                        theme,
                     ));
                 }
             } else if ranges.contains(&self.range) {
-                if used + separator_width + active_needed <= area.width as usize {
-                    spans.push(ratatui::text::Span::styled(SEPARATOR, theme.muted_style()));
-                    spans.push(segment_span(self.range.short_label(), true, theme));
-                } else if used + 1 + active_needed <= area.width as usize {
-                    spans.push(ratatui::text::Span::raw(" "));
-                    spans.push(segment_span(self.range.short_label(), true, theme));
+                if used + SEPARATOR_WIDTH + active_needed <= width as usize {
+                    segments.push(HeaderSegment::Separator(" │ "));
+                    segments.push(HeaderSegment::range(
+                        self.range.short_label(),
+                        self.range,
+                        true,
+                    ));
+                } else if used + 1 + active_needed <= width as usize {
+                    segments.push(HeaderSegment::Separator(" "));
+                    segments.push(HeaderSegment::range(
+                        self.range.short_label(),
+                        self.range,
+                        true,
+                    ));
                 }
             }
         }
+        segments
+    }
+
+    fn render_header(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect, theme: &Theme) {
+        let spans = self
+            .header_segments(area.width)
+            .into_iter()
+            .map(|segment| match segment {
+                HeaderSegment::Tab { label, active, .. }
+                | HeaderSegment::Range { label, active, .. } => segment_span(label, active, theme),
+                HeaderSegment::Separator(sep) => {
+                    ratatui::text::Span::styled(sep, theme.muted_style())
+                }
+            })
+            .collect::<Vec<_>>();
 
         frame.render_widget(
             ratatui::widgets::Paragraph::new(ratatui::text::Line::from(spans)),
-            content,
+            area,
         );
     }
 
@@ -776,12 +966,90 @@ impl App {
         ])
     }
 
+    fn handle_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Resize(_, _) => true,
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.handle_key(key);
+                true
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse, self.last_render_area.get()),
+            _ => false,
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent, frame_area: Rect) -> bool {
+        if !matches!(self.startup, StartupState::Ready) || self.search.is_some() {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if matches!(self.page, Page::Models | Page::Providers | Page::Sessions) {
+                    self.move_focus_clamped(1);
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if matches!(self.page, Page::Models | Page::Providers | Page::Sessions) {
+                    self.move_focus_clamped(-1);
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = Rect {
+                    width: frame_area.width.min(MAX_CONTENT_WIDTH),
+                    ..frame_area
+                };
+                if area.height < 2 {
+                    return false;
+                }
+                let header = Rect {
+                    x: area.x.saturating_add(1),
+                    y: area.y.saturating_add(1),
+                    width: area.width.saturating_sub(2),
+                    height: 1,
+                };
+                if mouse.row != header.y {
+                    return false;
+                }
+                let mut cursor = header.x as usize;
+                for segment in self.header_segments(header.width) {
+                    let width = segment.display_width();
+                    let col = mouse.column as usize;
+                    if col >= cursor && col < cursor + width {
+                        match segment {
+                            HeaderSegment::Tab { page, .. } => {
+                                self.set_page(page);
+                                return true;
+                            }
+                            HeaderSegment::Range { range, .. } => {
+                                self.range = range;
+                                self.focused_index = 0;
+                                self.search = None;
+                                self.recompute();
+                                return true;
+                            }
+                            HeaderSegment::Separator(_) => return false,
+                        }
+                    }
+                    cursor += width;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         // Before the first load lands only quitting and retrying mean anything:
         // range keys, find, share and export would act on an empty snapshot.
         if !matches!(self.startup, StartupState::Ready) {
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+                KeyCode::Char('q') => self.should_quit = true,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.should_quit = true;
                 }
@@ -848,7 +1116,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 let next = self.page.next();
                 self.set_page(next);
@@ -859,6 +1127,10 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.advance_focus(1),
             KeyCode::Up | KeyCode::Char('k') => self.advance_focus(-1),
+            KeyCode::PageDown => self.move_focus_clamped(PAGE_JUMP),
+            KeyCode::PageUp => self.move_focus_clamped(-PAGE_JUMP),
+            KeyCode::Home | KeyCode::Char('g') => self.focus_start(),
+            KeyCode::End | KeyCode::Char('G') => self.focus_end(),
             // The overview shows all time, so it has no range to cycle or set.
             KeyCode::Char('t') if self.page.uses_range() => {
                 self.range = self.next_range();
@@ -907,18 +1179,47 @@ impl App {
         }
     }
 
+    fn current_list_len(&self) -> Option<usize> {
+        match self.page {
+            Page::Models => Some(self.snapshot.models.len()),
+            Page::Providers => Some(self.snapshot.providers.len()),
+            Page::Sessions => Some(self.snapshot.sessions.len()),
+            Page::Overview => None,
+        }
+    }
+
     fn advance_focus(&mut self, delta: isize) {
-        let total = match self.page {
-            Page::Models => self.snapshot.models.len(),
-            Page::Providers => self.snapshot.providers.len(),
-            Page::Sessions => self.snapshot.sessions.len(),
-            Page::Overview => return,
+        let Some(total) = self.current_list_len() else {
+            return;
         };
         if total == 0 {
             return;
         }
         let next = (self.focused_index as isize + delta).rem_euclid(total as isize) as usize;
         self.focused_index = next;
+    }
+
+    fn move_focus_clamped(&mut self, delta: isize) {
+        let Some(total) = self.current_list_len() else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let max_index = (total - 1) as isize;
+        self.focused_index = (self.focused_index as isize + delta).clamp(0, max_index) as usize;
+    }
+
+    fn focus_start(&mut self) {
+        if self.current_list_len().is_some() {
+            self.focused_index = 0;
+        }
+    }
+
+    fn focus_end(&mut self) {
+        if let Some(total) = self.current_list_len() {
+            self.focused_index = total.saturating_sub(1);
+        }
     }
 
     fn enter_search(&mut self) {
@@ -981,7 +1282,7 @@ impl App {
         });
     }
 
-    fn clear_expired_status(&mut self) {
+    fn clear_expired_status(&mut self) -> bool {
         if self
             .status_message
             .as_ref()
@@ -989,6 +1290,9 @@ impl App {
             .is_some_and(|expires_at| Instant::now() >= expires_at)
         {
             self.status_message = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1194,7 +1498,7 @@ fn default_export_dir_from(
     temp.join("oc-stats").join("exports")
 }
 
-pub fn print_exit_art(theme_kind: ThemeKind) {
+pub fn exit_art_lines() -> Vec<String> {
     type NumStr = [&'static str; 4];
     const O: NumStr = ["    ", "█▀▀█", "█  █", "▀▀▀▀"];
     const C: NumStr = ["    ", "█▀▀▀", "█   ", "▀▀▀▀"];
@@ -1202,65 +1506,23 @@ pub fn print_exit_art(theme_kind: ThemeKind) {
     const T: NumStr = [" ▄  ", "▀█▀▀", " █  ", "  ▀▀"];
     const A: NumStr = ["    ", "█▀▀█", "█  █", "▀▀▀ ▀"];
 
-    fn eprint_last_line(str: &str, theme: ThemeKind) {
-        for ch in str.chars() {
-            match ch {
-                ' ' => eprint!(
-                    "{}",
-                    match theme {
-                        ThemeKind::Dark => "▀".dark_grey(),
-                        ThemeKind::Light => "▀".white(),
-                    }
-                ),
-                ch => eprint!("{ch}"),
-            }
-        }
-    }
+    (0..O.len())
+        .map(|idx| {
+            let (o, c, s, t, a) = (O[idx], C[idx], S[idx], T[idx], A[idx]);
+            // Dim foreground for `oc` and default terminal foreground for `stats`
+            // avoids painted background blocks on custom terminal themes.
+            format!(
+                "  {oc}  {stats}",
+                oc = format!("{o} {c}").dim(),
+                stats = format!("{s} {t} {a} {t} {s}"),
+            )
+        })
+        .collect()
+}
 
-    fn line_2_oc(str: &str, theme: ThemeKind) -> StyledContent<&str> {
-        match theme {
-            ThemeKind::Dark => str.dark_grey().on_black(),
-            ThemeKind::Light => str.dark_grey().on_white(),
-        }
-    }
-
-    fn line_2_stats(str: &str, theme: ThemeKind) -> StyledContent<&str> {
-        match theme {
-            ThemeKind::Dark => str.on_dark_grey(),
-            ThemeKind::Light => str.on_white(),
-        }
-    }
-
-    for idx in 0..O.len() {
-        let (o, c, s, t, a) = (O[idx], C[idx], S[idx], T[idx], A[idx]);
-        match idx {
-            0..2 => eprintln!(
-                "  {o} {c}  {s} {t} {a} {t} {s}",
-                o = o.dark_grey(),
-                c = c.dark_grey(),
-            ),
-            2 => eprintln!(
-                "  {o} {c}  {s} {t} {a} {t} {s}",
-                o = line_2_oc(o, theme_kind),
-                c = line_2_oc(c, theme_kind),
-                s = line_2_stats(s, theme_kind),
-                t = line_2_stats(t, theme_kind),
-                a = line_2_stats(a, theme_kind),
-            ),
-            3 => {
-                eprint!("  {o} {c}  ", o = o.dark_grey(), c = c.dark_grey());
-                eprint_last_line(s, theme_kind);
-                eprint!(" ");
-                eprint_last_line(t, theme_kind);
-                eprint!(" ");
-                eprint_last_line(a, theme_kind);
-                eprint_last_line(t, theme_kind);
-                eprint!(" ");
-                eprint_last_line(s, theme_kind);
-                eprintln!();
-            }
-            _ => unreachable!(),
-        }
+pub fn print_exit_art() {
+    for line in exit_art_lines() {
+        eprintln!("{line}");
     }
 }
 
@@ -2648,6 +2910,191 @@ mod tests {
         assert!(entries.iter().any(|name| name.ends_with(".json")));
 
         std::fs::remove_dir_all(&temp_root).unwrap();
+    }
+
+    #[test]
+    fn repeat_keys_advance_navigation_and_search_editing() {
+        let rows = (1..=4)
+            .map(|idx| {
+                let mut event = test_event();
+                event.model_id = format!("gpt-{idx}");
+                event
+            })
+            .collect();
+        let mut app = app_with(Page::Models, TimeRange::All, rows);
+
+        let repeat_down = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::empty(),
+            KeyEventKind::Repeat,
+        );
+        assert!(app.handle_event(Event::Key(repeat_down)));
+        assert_eq!(app.focused_index, 1);
+
+        // Repeat works in search input and Backspace too.
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
+        assert!(app.handle_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('g'),
+            KeyModifiers::empty(),
+            KeyEventKind::Repeat,
+        ))));
+        assert!(app.handle_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('p'),
+            KeyModifiers::empty(),
+            KeyEventKind::Repeat,
+        ))));
+        assert_eq!(app.search.as_ref().unwrap().query, "gp");
+
+        assert!(app.handle_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            KeyModifiers::empty(),
+            KeyEventKind::Repeat,
+        ))));
+        assert_eq!(app.search.as_ref().unwrap().query, "g");
+    }
+
+    #[test]
+    fn esc_does_not_quit_outside_search_and_quit_waits_for_pending_share() {
+        let mut loading = loading_app();
+        loading.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(!loading.should_quit);
+
+        let mut app = app_with(Page::Overview, TimeRange::All, vec![test_event()]);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(!app.should_quit, "Esc outside search must not quit");
+
+        // Esc still closes search when open.
+        app.set_page(Page::Models);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
+        assert!(app.search.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app.search.is_none());
+        assert!(!app.should_quit);
+
+        // Pending share waits cleanly for background completion before returning.
+        app.copy_in_progress = true;
+        let sender = app.clipboard_sender.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = sender.send("Copied share card".to_string());
+            });
+            app.wait_for_pending_share().await;
+        });
+        assert!(!app.copy_in_progress);
+    }
+
+    #[test]
+    fn pricing_update_during_loading_preserves_loading_status() {
+        let mut app = loading_app();
+        app.set_status("Reloading usage data from disk ...");
+
+        let refreshed = PricingCatalog {
+            models: BTreeMap::from([(
+                "openai/gpt-5".to_string(),
+                crate::cache::models_cache::ModelPricing {
+                    input: rust_decimal::Decimal::ONE,
+                    output: rust_decimal::Decimal::new(2, 0),
+                    cache_write: rust_decimal::Decimal::ONE,
+                    cache_read: rust_decimal::Decimal::new(1, 1),
+                },
+            )]),
+            cache_path: std::path::PathBuf::from("/tmp/models.json"),
+            refresh_needed: false,
+            availability: PricingAvailability::Cached,
+            load_notice: None,
+        };
+
+        assert!(!app.handle_pricing_update(Ok(refreshed)));
+        assert_eq!(
+            app.status_message.as_ref().unwrap().text,
+            "Reloading usage data from disk ..."
+        );
+        assert!(app.pricing.models.contains_key("openai/gpt-5"));
+    }
+
+    #[test]
+    fn day_rollover_recomputes_when_ready_and_idle_tick_needs_no_redraw() {
+        let mut app = app_with(Page::Models, TimeRange::Last7Days, vec![test_event()]);
+        let mut day = current_local_date();
+        let same_day = day;
+        assert!(!app.handle_day_rollover(&mut day, same_day));
+
+        let next_day = day.succ_opt().unwrap();
+        assert!(app.handle_day_rollover(&mut day, next_day));
+        assert_eq!(day, next_day);
+        assert_eq!(app.snapshot_cache_len(), 2);
+    }
+
+    #[test]
+    fn list_page_jumps_home_end_mouse_clicks_and_resize_work() {
+        let rows = (1..=25)
+            .map(|idx| {
+                let mut event = test_event();
+                event.model_id = format!("gpt-{idx:02}");
+                event
+            })
+            .collect();
+        let mut app = app_with(Page::Models, TimeRange::All, rows);
+        let _ = frame_text(&app, 100, 23);
+
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 10);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 0);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::empty()));
+        assert_eq!(app.focused_index, 0);
+
+        // Scroll wheel moves focus cleanly and stops at bounds.
+        assert!(app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        })));
+        assert_eq!(app.focused_index, 1);
+        assert!(app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::empty(),
+        })));
+        assert_eq!(app.focused_index, 0);
+
+        // Clicking header "Sessions" tab switches to Sessions.
+        let sessions_col = 1 + " Overview ".len() + " Models ".len() + " Providers ".len() + 2;
+        assert!(app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sessions_col as u16,
+            row: 1,
+            modifiers: KeyModifiers::empty(),
+        })));
+        assert_eq!(app.page, Page::Sessions);
+
+        // Resize marks dirty for immediate redraw.
+        assert!(app.handle_event(Event::Resize(120, 40)));
+    }
+
+    #[test]
+    fn exit_art_has_no_hardcoded_background_colors() {
+        let lines = exit_art_lines();
+        assert_eq!(lines.len(), 4);
+        let joined = lines.join("\n");
+        // 40/47/100/107 are ANSI background SGR codes (black/white/bright black/bright white).
+        for forbidden in ["[40m", "[47m", "[100m", "[107m"] {
+            assert!(
+                !joined.contains(forbidden),
+                "unexpected background ANSI code {forbidden} in exit art"
+            );
+        }
+        assert!(joined.contains("█▀▀█"));
     }
 
     /// Writes the README screenshots from the machine's own database, with the same

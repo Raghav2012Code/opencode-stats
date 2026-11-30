@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
     };
 
     let pricing = PricingCatalog::load().wrap_err("failed to load pricing catalog")?;
-    let (theme_kind, theme) =
+    let (_theme_kind, theme) =
         resolve_theme(cli.theme, &app_config).wrap_err("failed to resolve theme")?;
     let zero_cost_behavior = ZeroCostBehavior::from_ignore_zero(cli.ignore_zero);
     // The shell paints first; the database read lands in the background, like `R`.
@@ -99,11 +99,12 @@ async fn main() -> Result<()> {
         view,
         brand,
         reload_every,
-    );
+    )
+    .with_fullscreen(cli.fullscreen);
     app.begin_initial_load();
     app.run().await?;
     if show_exit_art {
-        print_exit_art(theme_kind);
+        print_exit_art();
     }
     Ok(())
 }
@@ -154,6 +155,12 @@ struct CliArgs {
         help = "Leave Pi session usage out even when its sessions directory is found"
     )]
     no_pi: bool,
+
+    #[arg(
+        long = "fullscreen",
+        help = "Run the dashboard in alternate-screen fullscreen mode"
+    )]
+    fullscreen: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -592,5 +599,16 @@ mod tests {
         let err = finalize_cache_update(path, None, result).unwrap_err();
 
         assert!(format!("{err:#}").contains("current pricing fallback status is unknown"));
+    }
+
+    #[test]
+    fn cli_parses_fullscreen_flag() {
+        use clap::Parser;
+
+        let default_args = super::CliArgs::try_parse_from(["oc-stats"]).unwrap();
+        assert!(!default_args.fullscreen);
+
+        let fullscreen_args = super::CliArgs::try_parse_from(["oc-stats", "--fullscreen"]).unwrap();
+        assert!(fullscreen_args.fullscreen);
     }
 }
