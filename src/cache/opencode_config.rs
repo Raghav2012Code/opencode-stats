@@ -8,20 +8,36 @@ use serde_json::Value;
 use crate::cache::errors::{Error, Result};
 use crate::cache::models_cache::{ModelPricing, map_models_root_to_local};
 
-pub fn load_pricing_overrides() -> Result<BTreeMap<String, ModelPricing>> {
-    let merged = load_merged_config()?;
-    Ok(extract_pricing_overrides(&merged))
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PricingOverrides {
+    pub models: BTreeMap<String, ModelPricing>,
+    pub warnings: Vec<String>,
 }
 
-fn load_merged_config() -> Result<Value> {
-    let mut merged = Value::Object(serde_json::Map::new());
-    for path in candidate_config_paths()? {
-        let Some(config) = read_config_if_exists(&path)? else {
-            continue;
-        };
-        merge_json(&mut merged, config);
+pub fn load_pricing_overrides() -> Result<PricingOverrides> {
+    let paths = candidate_config_paths()?;
+    Ok(load_pricing_overrides_from_paths(&paths))
+}
+
+pub(crate) fn load_pricing_overrides_from_paths(paths: &[PathBuf]) -> PricingOverrides {
+    let mut warnings = Vec::new();
+    let merged = load_merged_config(paths, &mut warnings);
+    PricingOverrides {
+        models: extract_pricing_overrides(&merged),
+        warnings,
     }
-    Ok(merged)
+}
+
+fn load_merged_config(paths: &[PathBuf], warnings: &mut Vec<String>) -> Value {
+    let mut merged = Value::Object(serde_json::Map::new());
+    for path in paths {
+        match read_config_if_exists(path) {
+            Ok(Some(config)) => merge_json(&mut merged, config),
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("Ignored OpenCode pricing overrides: {err}")),
+        }
+    }
+    merged
 }
 
 fn candidate_config_paths() -> Result<Vec<PathBuf>> {
@@ -56,23 +72,26 @@ fn candidate_config_paths() -> Result<Vec<PathBuf>> {
 }
 
 fn discover_project_config_path() -> Result<Option<PathBuf>> {
-    let mut current = env::current_dir().map_err(|e| Error::CurrentDir { source: e })?;
+    let current = env::current_dir().map_err(|e| Error::CurrentDir { source: e })?;
+    Ok(discover_project_config_path_in(&current))
+}
+
+fn discover_project_config_path_in(start_dir: &Path) -> Option<PathBuf> {
+    let mut current = start_dir.to_path_buf();
 
     loop {
         for name in ["opencode.json", "opencode.jsonc"] {
             let candidate = current.join(name);
             if candidate.exists() {
-                return Ok(Some(candidate));
+                return Some(candidate);
             }
         }
 
         if current.join(".git").exists() {
-            return Ok(None);
+            return None;
         }
 
-        let Some(parent) = current.parent() else {
-            return Ok(None);
-        };
+        let parent = current.parent()?;
         current = parent.to_path_buf();
     }
 }
@@ -133,9 +152,14 @@ fn extract_pricing_overrides(config: &Value) -> BTreeMap<String, ModelPricing> {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_config_paths, extract_pricing_overrides, merge_json};
+    use super::{
+        candidate_config_paths, discover_project_config_path_in, extract_pricing_overrides,
+        load_pricing_overrides_from_paths, merge_json,
+    };
+    use crate::test_support::unique_temp_dir;
     use rust_decimal::Decimal;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn looks_for_the_global_config_where_opencode_keeps_it() {
@@ -201,5 +225,40 @@ mod tests {
             result.get("openai/gpt-5-mini").unwrap().input,
             Decimal::new(3, 0)
         );
+    }
+
+    #[test]
+    fn malformed_project_opencode_jsonc_emits_warning_without_dropping_valid_overrides() {
+        let dir = unique_temp_dir("opencode-config-malformed");
+        let global_path = dir.join("global-opencode.json");
+        let project_dir = dir.join("project");
+        let nested_dir = project_dir.join("src");
+        fs::create_dir_all(project_dir.join(".git")).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(
+            &global_path,
+            r#"{"provider":{"openai":{"models":{"gpt-5":{"cost":{"input":1,"output":2}}}}}}"#,
+        )
+        .unwrap();
+        let project_config = project_dir.join("opencode.jsonc");
+        fs::write(&project_config, "{ \"provider\": { broken jsonc ").unwrap();
+
+        let discovered = discover_project_config_path_in(&nested_dir).unwrap();
+        assert_eq!(discovered, project_config);
+
+        let loaded = load_pricing_overrides_from_paths(&[global_path, discovered]);
+
+        assert_eq!(
+            loaded.models.get("openai/gpt-5").unwrap().input,
+            Decimal::ONE
+        );
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(
+            loaded.warnings[0].contains("opencode.jsonc"),
+            "unexpected warning: {}",
+            loaded.warnings[0]
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

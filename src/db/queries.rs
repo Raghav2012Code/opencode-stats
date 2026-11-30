@@ -246,9 +246,11 @@ fn messages_sql(schema: Schema) -> &'static str {
         FROM session_message
         WHERE type IN ('assistant', 'compaction', 'user')
         UNION ALL
-        SELECT session_id, NULL AS role, data
-        FROM message
-        WHERE id NOT IN (SELECT id FROM session_message)
+        SELECT m.session_id, NULL AS role, m.data
+        FROM message m
+        WHERE NOT EXISTS (
+            SELECT 1 FROM session_message sm WHERE sm.id = m.id
+        )
         "
         }
         Schema {
@@ -1265,5 +1267,60 @@ mod tests {
 
         let _ = fs::remove_file(opencode);
         let _ = fs::remove_dir_all(sessions);
+    }
+
+    #[test]
+    fn legacy_messages_survive_null_id_in_session_message() {
+        let db_path = unique_temp_path("null-session-message-id", ".db");
+        let conn = Connection::open(&db_path).unwrap();
+
+        conn.execute_batch(
+            "
+            CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT, worktree TEXT);
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+            );
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            INSERT INTO project (id, name, worktree) VALUES ('proj_1', 'demo', '/tmp/demo');
+            INSERT INTO session (id, project_id, title, time_created, time_updated)
+                VALUES ('ses_legacy', 'proj_1', 'Legacy', 1710000000000, 1710000001000);
+            INSERT INTO session_v2 (id, project_id, title, time_created, time_updated)
+                VALUES ('ses_new', 'proj_1', 'Modern', 1710000000000, 1710000001000);
+            ",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, data) VALUES (NULL, 'ses_new', 'assistant', 1, ?1)",
+            [r#"{"model":{"providerID":"opencode","id":"glm-5.3-flash"},"cost":0.10,"tokens":{"input":10,"output":5},"time":{"created":1710000000000}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, data) VALUES ('msg_legacy', 'ses_legacy', ?1)",
+            [r#"{"role":"assistant","providerID":"opencode","modelID":"muse-spark","cost":0.20,"tokens":{"input":20,"output":5},"time":{"created":1710000000000}}"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let data = load_from_sqlite(&db_path).unwrap();
+
+        assert_eq!(data.events.len(), 2);
+        assert!(
+            data.events
+                .iter()
+                .any(|event| event.session_id == "ses_legacy"),
+            "legacy message should not be dropped when session_message has a NULL id"
+        );
+
+        let _ = fs::remove_file(db_path);
     }
 }

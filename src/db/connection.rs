@@ -1,9 +1,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
 use crate::db::errors::{Error, Result};
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where the user could have meant when no path is named. With a named path this is that
 /// path alone: the standard locations are not consulted, so the error report cannot imply
@@ -86,6 +89,9 @@ fn usable_database(path: PathBuf) -> Option<PathBuf> {
 pub fn open_database(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| Error::database_open(path, e))?;
+    // Wait out concurrent OpenCode WAL checkpoints instead of failing immediately with SQLITE_BUSY.
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .map_err(|e| Error::database_open(path, e))?;
     // One sequential scan over the payload table: mmap stops SQLite copying every page it
     // reads. A hint only, so a filesystem that refuses it changes nothing.
     let _ = conn.pragma_update(None, "mmap_size", 2_147_483_648i64);
@@ -103,8 +109,7 @@ pub fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
 }
 
 pub fn database_has_expected_tables(path: &Path) -> Result<bool> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| Error::database_open(path, e))?;
+    let conn = open_database(path)?;
 
     if !table_exists(&conn, "project")? {
         return Ok(false);
@@ -128,7 +133,7 @@ fn dedupe_preserve_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        database_candidates, database_has_expected_tables, named_database_path,
+        database_candidates, database_has_expected_tables, named_database_path, open_database,
         resolve_database_path,
     };
     use std::fs;
@@ -213,6 +218,24 @@ mod tests {
         drop(conn);
 
         assert!(!database_has_expected_tables(&db_path).unwrap());
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn open_database_configures_non_zero_busy_timeout() {
+        let db_path = unique_temp_path("busy-timeout", ".db");
+        synthetic_database(&db_path);
+
+        let conn = open_database(&db_path).unwrap();
+        let timeout_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert!(
+            timeout_ms > 0,
+            "expected non-zero busy_timeout, got {timeout_ms}"
+        );
+
+        drop(conn);
         let _ = fs::remove_file(db_path);
     }
 }

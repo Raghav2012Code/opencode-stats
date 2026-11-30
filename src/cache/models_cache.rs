@@ -57,6 +57,15 @@ impl PricingCatalog {
     pub fn load() -> Result<Self> {
         let cache_path = default_cache_path()?;
         let mut warnings = Vec::new();
+        let overrides = load_overrides_or_warn(&mut warnings);
+        Ok(Self::load_with_overrides(cache_path, overrides, warnings))
+    }
+
+    fn load_with_overrides(
+        cache_path: PathBuf,
+        overrides: opencode_config::PricingOverrides,
+        mut warnings: Vec<String>,
+    ) -> Self {
         let cached = match load_cached_models(&cache_path) {
             Ok(cached) => cached,
             Err(err) => {
@@ -67,7 +76,8 @@ impl PricingCatalog {
                 BTreeMap::new()
             }
         };
-        let config = opencode_config::load_pricing_overrides()?;
+        warnings.extend(overrides.warnings);
+        let config = overrides.models;
         let refresh_needed = cache_is_stale(&cache_path).unwrap_or(true);
         let availability = if !cached.is_empty() {
             PricingAvailability::Cached
@@ -78,13 +88,13 @@ impl PricingCatalog {
         };
         let merged = merge_with_priority(cached, config);
 
-        Ok(Self {
+        Self {
             models: merged,
             cache_path,
             refresh_needed,
             availability,
-            load_notice: (!warnings.is_empty()).then(|| warnings.join("; ")),
-        })
+            load_notice: combine_notices(&warnings),
+        }
     }
 
     pub fn lookup_for_event(&self, event: &UsageEvent) -> Option<&ModelPricing> {
@@ -101,17 +111,42 @@ impl PricingCatalog {
         }
     }
 
-    fn from_sources(cache_path: PathBuf, remote: BTreeMap<String, ModelPricing>) -> Result<Self> {
-        let config = opencode_config::load_pricing_overrides()?;
-        let merged = merge_with_priority(remote, config);
-        Ok(Self {
+    fn from_sources(cache_path: PathBuf, remote: BTreeMap<String, ModelPricing>) -> Self {
+        let mut warnings = Vec::new();
+        let overrides = load_overrides_or_warn(&mut warnings);
+        Self::from_sources_with_overrides(cache_path, remote, overrides, warnings)
+    }
+
+    fn from_sources_with_overrides(
+        cache_path: PathBuf,
+        remote: BTreeMap<String, ModelPricing>,
+        overrides: opencode_config::PricingOverrides,
+        mut warnings: Vec<String>,
+    ) -> Self {
+        warnings.extend(overrides.warnings);
+        let merged = merge_with_priority(remote, overrides.models);
+        Self {
             models: merged,
             cache_path,
             refresh_needed: false,
             availability: PricingAvailability::Cached,
-            load_notice: None,
-        })
+            load_notice: combine_notices(&warnings),
+        }
     }
+}
+
+fn load_overrides_or_warn(warnings: &mut Vec<String>) -> opencode_config::PricingOverrides {
+    match opencode_config::load_pricing_overrides() {
+        Ok(overrides) => overrides,
+        Err(err) => {
+            warnings.push(format!("Ignored OpenCode pricing overrides: {err}"));
+            opencode_config::PricingOverrides::default()
+        }
+    }
+}
+
+fn combine_notices(warnings: &[String]) -> Option<String> {
+    (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
 pub fn price_tokens(tokens: &TokenUsage, pricing: &ModelPricing) -> Decimal {
@@ -148,26 +183,44 @@ async fn fetch_remote_catalog(cache_path: &Path) -> Result<PricingCatalog> {
     let payload = http_client::fetch_json(MODELS_DEV_URL).await?;
     let remote = map_models_root_to_local("", &payload);
     persist_cached_models(cache_path, &remote)?;
-    PricingCatalog::from_sources(cache_path.to_path_buf(), remote)
+    Ok(PricingCatalog::from_sources(
+        cache_path.to_path_buf(),
+        remote,
+    ))
+}
+
+fn temp_cache_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("{}.tmp", std::process::id()))
 }
 
 fn persist_cached_models(path: &Path, models: &BTreeMap<String, ModelPricing>) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|e| Error::CacheDirCreate {
             path: parent.to_path_buf(),
             source: e,
         })?;
     }
-    let temp = path.with_extension("tmp");
+    // A per-process temp name, so two oc-stats never write into the same file and the
+    // rename always publishes one whole copy.
+    let temp = temp_cache_path(path);
     let bytes = serde_json::to_vec_pretty(models)?;
-    fs::write(&temp, bytes).map_err(|e| Error::CacheWrite {
-        path: temp.clone(),
-        source: e,
-    })?;
-    fs::rename(&temp, path).map_err(|e| Error::CacheWrite {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    if let Err(e) = fs::write(&temp, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::CacheWrite {
+            path: temp,
+            source: e,
+        });
+    }
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::CacheWrite {
+            path: path.to_path_buf(),
+            source: e,
+        });
+    }
     Ok(())
 }
 
@@ -327,11 +380,17 @@ fn decimal_from_json(value: Option<&serde_json::Value>) -> Decimal {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelPricing, map_models_root_to_local};
+    use super::{
+        ModelPricing, PricingAvailability, PricingCatalog, load_cached_models,
+        map_models_root_to_local, persist_cached_models, temp_cache_path,
+    };
+    use crate::cache::opencode_config;
     use crate::db::models::{TokenUsage, UsageEvent};
+    use crate::test_support::unique_temp_dir;
     use rust_decimal::Decimal;
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]
@@ -504,5 +563,89 @@ mod tests {
 
         assert_eq!(pricing.input, Decimal::new(3, 7));
         assert_eq!(pricing.output, Decimal::new(4, 7));
+    }
+
+    #[test]
+    fn malformed_project_opencode_jsonc_produces_non_fatal_load_notice() {
+        let dir = unique_temp_dir("pricing-malformed-jsonc");
+        let cache_path = dir.join("models.json");
+        let bad_jsonc = dir.join("opencode.jsonc");
+        fs::write(&bad_jsonc, "{ invalid jsonc ").unwrap();
+
+        let overrides = opencode_config::load_pricing_overrides_from_paths(&[bad_jsonc]);
+        let catalog = PricingCatalog::load_with_overrides(cache_path.clone(), overrides, vec![]);
+
+        assert_eq!(catalog.availability, PricingAvailability::Empty);
+        let notice = catalog
+            .load_notice
+            .as_deref()
+            .expect("malformed opencode.jsonc should produce a load_notice");
+        assert!(
+            notice.contains("opencode.jsonc"),
+            "unexpected notice: {notice}"
+        );
+
+        // Also combines cleanly when cached models.json is corrupt too.
+        fs::write(&cache_path, b"not-json").unwrap();
+        let overrides =
+            opencode_config::load_pricing_overrides_from_paths(&[dir.join("opencode.jsonc")]);
+        let refreshed = PricingCatalog::from_sources_with_overrides(
+            cache_path.clone(),
+            BTreeMap::new(),
+            overrides.clone(),
+            vec![],
+        );
+        assert!(
+            refreshed
+                .load_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("opencode.jsonc"))
+        );
+
+        let combined = PricingCatalog::load_with_overrides(cache_path, overrides, vec![]);
+        let combined_notice = combined
+            .load_notice
+            .as_deref()
+            .expect("combined notice should be present");
+        assert!(
+            combined_notice.contains("Failed to load cached pricing")
+                && combined_notice.contains("opencode.jsonc"),
+            "unexpected combined notice: {combined_notice}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persist_cached_models_uses_pid_scoped_temp_file() {
+        let dir = unique_temp_dir("models-pid-tmp");
+        let cache_path = dir.join("models.json");
+        let expected_temp = temp_cache_path(&cache_path);
+        assert_eq!(
+            expected_temp.file_name().and_then(|name| name.to_str()),
+            Some(format!("models.{}.tmp", std::process::id()).as_str())
+        );
+
+        let fixed_tmp = dir.join("models.tmp");
+        fs::write(&fixed_tmp, b"other-process").unwrap();
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "openai/gpt-5".to_string(),
+            ModelPricing {
+                input: Decimal::ONE,
+                output: Decimal::new(2, 0),
+                cache_write: Decimal::ONE,
+                cache_read: Decimal::new(1, 1),
+            },
+        );
+
+        persist_cached_models(&cache_path, &models).unwrap();
+
+        assert!(!expected_temp.exists());
+        assert_eq!(fs::read(&fixed_tmp).unwrap(), b"other-process");
+        assert_eq!(load_cached_models(&cache_path).unwrap(), models);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
