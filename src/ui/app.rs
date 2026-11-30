@@ -9,7 +9,7 @@ use crossterm::style::{StyledContent, Stylize};
 use futures::StreamExt;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::CrosstermBackend;
-use ratatui::widgets::{Block, Padding};
+use ratatui::widgets::{Block, Padding, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport, backend::TestBackend};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
@@ -29,7 +29,7 @@ use crate::ui::overview::render_overview;
 use crate::ui::sessions::render_sessions;
 use crate::ui::share::{ClipboardSink, ShareJob, SystemClipboard, perform_share};
 use crate::ui::theme::{Theme, ThemeKind};
-use crate::ui::widgets::common::{segment_span};
+use crate::ui::widgets::common::{segment_span, truncate_label};
 use crate::utils::formatting::format_price_summary;
 use crate::utils::pricing::ZeroCostBehavior;
 use crate::utils::time::{TimeRange, current_local_date};
@@ -577,7 +577,7 @@ impl App {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Min(16),
+            Constraint::Fill(1),
             Constraint::Length(1),
         ]);
 
@@ -649,7 +649,7 @@ impl App {
         self.render_footer(frame, footer, theme);
     }
 
-    /// The startup body: a title, one detail line, and the keys that work. The shell
+    /// The startup body: a title, wrapped detail lines, and the keys that work. The shell
     /// chrome around it is the app's, so loading and failure read as app states.
     fn render_notice(
         frame: &mut Frame<'_>,
@@ -659,21 +659,25 @@ impl App {
         hint: &str,
         theme: &Theme,
     ) {
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                title.to_string(),
-                ratatui::style::Style::default().fg(theme.foreground),
-            )),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                detail.to_string(),
+        let mut lines = vec![ratatui::text::Line::from(ratatui::text::Span::styled(
+            title.to_string(),
+            ratatui::style::Style::default().fg(theme.foreground),
+        ))];
+        for line in detail.split('\n') {
+            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                line.to_string(),
                 theme.muted_style(),
-            )),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                hint.to_string(),
-                theme.muted_style(),
-            )),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), area);
+            )));
+        }
+        lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+            hint.to_string(),
+            theme.muted_style(),
+        )));
+        let body = ratatui::text::Text::from(lines);
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(body).wrap(Wrap { trim: false }),
+            area,
+        );
     }
 
     /// Where the first read looks: the named database, or auto-discovery.
@@ -741,7 +745,7 @@ impl App {
     fn render_footer(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect, theme: &Theme) {
         let line = match &self.status_message {
             Some(status) => ratatui::text::Line::from(ratatui::text::Span::styled(
-                status.text.clone(),
+                truncate_label(&status.text, area.width as usize),
                 theme.muted_style(),
             )),
             None => footer_hints(area.width, theme),
@@ -1671,6 +1675,52 @@ mod tests {
     }
 
     #[test]
+    fn long_footer_status_truncates_with_ellipsis_inside_area_width() {
+        let mut app = app_with(Page::Overview, TimeRange::All, vec![test_event()]);
+        app.set_status(
+            "Exported oc-stats-all-1700000000.csv, oc-stats-all-1700000000.json",
+        );
+
+        let frame = frame_text(&app, 60, 23);
+        let footer = frame.lines().last().unwrap_or_default().trim();
+
+        assert!(footer.starts_with("Exported "), "footer was: {footer:?}");
+        assert!(
+            footer.ends_with("..."),
+            "expected ellipsis truncation in footer: {footer:?}"
+        );
+        assert!(
+            UnicodeWidthStr::width(footer) <= 58,
+            "footer exceeded padded width: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn short_terminal_preserves_header_divider_and_footer() {
+        let app = app_with(Page::Overview, TimeRange::All, vec![test_event()]);
+        let frame = frame_text(&app, 100, 14);
+        let lines: Vec<&str> = frame.lines().collect();
+
+        assert_eq!(lines.len(), 14);
+        assert!(
+            lines[0].contains("Loaded"),
+            "divider missing on short terminal:\n{frame}"
+        );
+        assert!(
+            lines[1].contains("Overview") && lines[1].contains("Sessions"),
+            "header missing on short terminal:\n{frame}"
+        );
+        assert!(
+            lines.last().unwrap_or(&"").contains("tab pages"),
+            "footer missing on short terminal:\n{frame}"
+        );
+        assert!(
+            frame.contains("Total tokens:"),
+            "overview metrics missing on short terminal:\n{frame}"
+        );
+    }
+
+    #[test]
     fn an_active_filter_is_stated_on_the_rule() {
         let data = test_data(vec![test_event()]);
         let filtered = App::new(
@@ -2161,6 +2211,28 @@ mod tests {
         assert!(frame.contains("Failed to load usage data"), "{frame}");
         assert!(frame.contains("retry"), "{frame}");
         assert!(app.snapshot.models.is_empty());
+    }
+
+    #[test]
+    fn failed_initial_load_wraps_long_detail_without_clipping() {
+        use crate::db::errors::Error;
+        use std::path::PathBuf;
+
+        let mut app = loading_app();
+        app.apply_reload(Err(Error::database_not_found(vec![
+            PathBuf::from("/first/candidate/opencode/opencode.db"),
+            PathBuf::from("/second/candidate/local/opencode/opencode.db"),
+            PathBuf::from("/third/candidate/trailing-sentinel/opencode.db"),
+        ])));
+
+        let frame = frame_text(&app, 60, 18);
+        assert!(frame.contains("Failed to load usage data"), "{frame}");
+        assert!(frame.contains("/first/candidate/"), "{frame}");
+        assert!(
+            frame.contains("trailing-sentinel/opencode.db"),
+            "wrapped notice must preserve trailing detail:\n{frame}"
+        );
+        assert!(frame.contains("R retry"), "{frame}");
     }
 
     #[test]
