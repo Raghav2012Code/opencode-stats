@@ -366,9 +366,10 @@ pub(crate) fn render_list_page<R, B, D>(
         ])
         .areas(area);
 
-    let effective_focus: Option<usize> = search
-        .and_then(|s| s.filtered_indices.get(s.selected).copied())
-        .or(Some(focused_index));
+    let effective_focus: Option<usize> = match search {
+        Some(s) => s.filtered_indices.get(s.selected).copied(),
+        None => Some(focused_index),
+    };
 
     draw_body(frame, body_area, effective_focus);
 
@@ -568,11 +569,7 @@ fn render_search_overlay<R: ListRow>(
     let visible_end = (visible_start + 5).min(filtered_total);
     let visible_slice = &search.filtered_indices[visible_start..visible_end];
 
-    let hint = format!(
-        "{}/{} | ↑/↓ | <esc> quit | <enter> select",
-        filtered_total,
-        items.len(),
-    );
+    let hint = fit_search_hint(filtered_total, items.len(), header_area.width as usize);
     let hint_width = UnicodeWidthStr::width(hint.as_str()) as u16;
     let [input_area, hint_area] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(hint_width)])
@@ -634,35 +631,62 @@ fn render_search_overlay<R: ListRow>(
                 },
             );
 
-            let mut spans: Vec<Span> = Vec::new();
-            let fg = Style::default().fg(theme.foreground);
-            if search.query.trim().is_empty() {
-                spans.push(Span::styled(id.to_string(), fg));
-            } else {
-                let ranges = search.cached_highlight(real_idx, id);
-                if ranges.is_empty() {
-                    spans.push(Span::styled(id.to_string(), fg));
-                } else {
-                    let mut cursor = 0usize;
-                    for (start, end) in &ranges {
-                        if *start > cursor {
-                            spans.push(Span::styled(id[cursor..*start].to_string(), fg));
-                        }
-                        spans.push(Span::styled(&id[*start..*end], theme.accent_style()));
-                        cursor = *end;
-                    }
-                    if cursor < id.len() {
-                        spans.push(Span::styled(id[cursor..].to_string(), fg));
-                    }
-                }
-            }
-            spans.push(Span::styled(format!(" ({:.2}%)", pct), theme.muted_style()));
-
             let text_rect = Rect {
                 x: text_area.x + 1,
                 y: text_area.y,
                 width: text_area.width.saturating_sub(1),
                 height: 1,
+            };
+            let line_budget = text_rect.width as usize;
+            let pct_text = format!(" ({:.2}%)", pct);
+            let pct_width = UnicodeWidthStr::width(pct_text.as_str());
+            let fg = Style::default().fg(theme.foreground);
+
+            let spans = if line_budget <= pct_width {
+                vec![Span::styled(
+                    truncate_label(&pct_text, line_budget),
+                    theme.muted_style(),
+                )]
+            } else {
+                let id_budget = line_budget - pct_width;
+                let (visible_id, truncated) = fit_prefix_with_ellipsis(id, id_budget);
+                let mut row_spans = if let Some(prefix) = visible_id {
+                    let prefix_end = prefix.len();
+                    if search.query.trim().is_empty() {
+                        vec![Span::styled(prefix.to_string(), fg)]
+                    } else {
+                        let ranges = search.cached_highlight(real_idx, id);
+                        let mut out = Vec::new();
+                        let mut cursor = 0usize;
+                        for &(start, end) in &ranges {
+                            if start >= prefix_end {
+                                break;
+                            }
+                            let clamped_end = end.min(prefix_end);
+                            if start > cursor {
+                                out.push(Span::styled(prefix[cursor..start].to_string(), fg));
+                            }
+                            if clamped_end > start {
+                                out.push(Span::styled(
+                                    prefix[start..clamped_end].to_string(),
+                                    theme.accent_style(),
+                                ));
+                            }
+                            cursor = clamped_end;
+                        }
+                        if cursor < prefix_end {
+                            out.push(Span::styled(prefix[cursor..].to_string(), fg));
+                        }
+                        out
+                    }
+                } else {
+                    vec![Span::styled(".".repeat(id_budget), fg)]
+                };
+                if truncated {
+                    row_spans.push(Span::styled("...", fg));
+                }
+                row_spans.push(Span::styled(pct_text, theme.muted_style()));
+                row_spans
             };
             frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
         }
@@ -682,6 +706,45 @@ fn render_search_overlay<R: ListRow>(
             );
         }
     }
+}
+
+/// Picks the longest search-bar hint that leaves room for the query input without clipping.
+fn fit_search_hint(filtered_total: usize, total: usize, header_width: usize) -> String {
+    const MIN_INPUT_WIDTH: usize = 14;
+    let candidates = [
+        format!("{filtered_total}/{total} | ↑/↓ | <esc> quit | <enter> select"),
+        format!("{filtered_total}/{total} | ↑/↓ | esc/enter"),
+        format!("{filtered_total}/{total}"),
+    ];
+    for candidate in candidates {
+        if UnicodeWidthStr::width(candidate.as_str()) + MIN_INPUT_WIDTH <= header_width {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
+/// Splits `value` to fit inside `max_columns` (including `"..."` when shortened). Returns
+/// `(None, false)` when `max_columns < 3` and the text exceeds it so the caller can fill dots.
+fn fit_prefix_with_ellipsis(value: &str, max_columns: usize) -> (Option<&str>, bool) {
+    if UnicodeWidthStr::width(value) <= max_columns {
+        return (Some(value), false);
+    }
+    if max_columns < 3 {
+        return (None, false);
+    }
+    let budget = max_columns - 3;
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in value.char_indices() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        end = idx + ch.len_utf8();
+    }
+    (Some(&value[..end]), true)
 }
 
 /// Sessions ranked by cost, most expensive first. The top area lists the leading
@@ -1071,6 +1134,111 @@ mod tests {
             list_lines_with_scope(&snap, false, 1, None, None, ChartScope::Compare).join("\n");
         assert!(compare_text.contains("2B"), "{compare_text}");
         assert!(compare_text.contains("c focused"), "{compare_text}");
+    }
+
+    #[test]
+    fn search_with_zero_matches_clears_effective_focus_highlight() {
+        let snap = snapshot(
+            vec![usage_row("gpt-5", 100), usage_row("claude-4", 50)],
+            vec![],
+        );
+        let mut search =
+            super::SearchState::new(vec!["gpt-5".to_string(), "claude-4".to_string()], 0);
+        search.query = "zzz-nomatch".to_string();
+        search.update_filter();
+        assert!(search.filtered_indices.is_empty());
+
+        let theme = Theme::builtin_dark();
+        let mut snap_with_series = snap;
+        snap_with_series.chart = ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, 100.0],
+            x_labels: vec!["Oct 1".to_string(), "Oct 2".to_string()],
+            series: vec![ModelChartSeries {
+                model_id: "gpt-5".to_string(),
+                palette_index: 0,
+                points: vec![(0.0, 50.0), (1.0, 80.0)],
+            }],
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_models(
+                    frame,
+                    frame.area(),
+                    &snap_with_series,
+                    0,
+                    Some(&search),
+                    None,
+                    ChartScope::Focused,
+                    &theme,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let drew_series = buffer
+            .content()
+            .iter()
+            .any(|cell| cell.fg == theme.series_color(0) && cell.symbol() != " ");
+        assert!(
+            !drew_series,
+            "zero-match search must not keep the pre-search series highlighted"
+        );
+    }
+
+    #[test]
+    fn search_overlay_keeps_percentage_visible_on_long_titles_and_narrow_widths() {
+        let long_id = "checking-extremely-long-session-title-that-must-truncate-cleanly";
+        let snap = snapshot(vec![usage_row(long_id, 42)], vec![]);
+        let mut search = super::SearchState::new(vec![long_id.to_string()], 0);
+        search.query = "checking truncate".to_string();
+        search.update_filter();
+
+        let theme = Theme::builtin_dark();
+        let mut terminal = Terminal::new(TestBackend::new(45, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_models(
+                    frame,
+                    frame.area(),
+                    &snap,
+                    0,
+                    Some(&search),
+                    None,
+                    ChartScope::Focused,
+                    &theme,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            text.contains("(100.00%)"),
+            "percentage must not be clipped off by long title:\n{text}"
+        );
+        assert!(
+            text.contains("..."),
+            "long title must be truncated with ellipsis:\n{text}"
+        );
+        assert!(
+            text.contains("1/1"),
+            "counter must stay readable on narrow header:\n{text}"
+        );
+        assert!(
+            !text.contains("<ent"),
+            "hint must drop gracefully instead of clipping mid-tag:\n{text}"
+        );
     }
 
     fn search_ids() -> Vec<String> {

@@ -814,7 +814,7 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Up => {
+                KeyCode::Up if !search.filtered_indices.is_empty() => {
                     if search.selected == 0 {
                         let total = search.filtered_indices.len();
                         search.selected = total.saturating_sub(1);
@@ -829,14 +829,11 @@ impl App {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.should_quit = true;
                 }
-                KeyCode::Char(' ') if search.query.len() < MAX_QUERY_LEN => {
-                    search.query.push(' ');
-                    self.update_search_filter();
-                }
                 KeyCode::Char(value)
                     if !value.is_control()
-                        && value.is_ascii_graphic()
-                        && search.query.len() < MAX_QUERY_LEN =>
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && search.query.len() + value.len_utf8() <= MAX_QUERY_LEN =>
                 {
                     search.query.push(value);
                     self.update_search_filter();
@@ -2363,6 +2360,36 @@ mod tests {
         // Ctrl+C still quits even on Models/Providers.
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn search_accepts_non_ascii_unicode_characters() {
+        let mut cjk = test_event();
+        cjk.session_id = "ses_cjk".to_string();
+        cjk.session_title = Some("修复登录页面的布局问题".to_string());
+        let mut ascii = test_event();
+        ascii.session_id = "ses_ascii".to_string();
+        ascii.session_title = Some("Café layout".to_string());
+
+        let mut app = app_with(Page::Sessions, TimeRange::All, vec![cjk, ascii]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        for ch in ['修', '复'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let search = app.search.as_ref().expect("search stays open");
+        assert_eq!(search.query, "修复");
+        assert_eq!(search.filtered_indices.len(), 1);
+
+        // Accented characters and spaces also work.
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        for ch in ['c', 'a', 'f', 'é', ' '] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let search = app.search.as_ref().expect("search stays open");
+        assert_eq!(search.query, "café ");
+        assert_eq!(search.filtered_indices.len(), 1);
     }
 
     use crate::analytics::build_snapshot;
