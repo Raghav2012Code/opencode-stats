@@ -695,17 +695,25 @@ impl App {
         // The overview is all time, so it shows no range selector to click through. The
         // strip lists the ranges the page offers, and is only drawn in full when it fits:
         // a narrow terminal falls back to the active range on its own, because a clipped
-        // label reads as a missing range.
+        // label reads as a missing range. A separator keeps the active tab and active
+        // range pill visually distinct when both sit side by side.
         if self.page.uses_range() {
+            const SEPARATOR: &str = " │ ";
+            let separator_width = UnicodeWidthStr::width(SEPARATOR);
             let ranges = self.page.range_options();
-            let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+            let used: usize = spans
+                .iter()
+                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .sum();
             // `segment_span` renders one space either side of the label.
             let needed: usize = ranges
                 .iter()
-                .map(|range| range.short_label().chars().count() + 2)
+                .map(|range| UnicodeWidthStr::width(range.short_label()) + 2)
                 .sum();
+            let active_needed = UnicodeWidthStr::width(self.range.short_label()) + 2;
 
-            if used + needed <= area.width as usize {
+            if used + separator_width + needed <= area.width as usize {
+                spans.push(ratatui::text::Span::styled(SEPARATOR, theme.muted_style()));
                 for &range in ranges {
                     spans.push(segment_span(
                         range.short_label(),
@@ -714,7 +722,13 @@ impl App {
                     ));
                 }
             } else if ranges.contains(&self.range) {
-                spans.push(segment_span(self.range.short_label(), true, theme));
+                if used + separator_width + active_needed <= area.width as usize {
+                    spans.push(ratatui::text::Span::styled(SEPARATOR, theme.muted_style()));
+                    spans.push(segment_span(self.range.short_label(), true, theme));
+                } else if used + 1 + active_needed <= area.width as usize {
+                    spans.push(ratatui::text::Span::raw(" "));
+                    spans.push(segment_span(self.range.short_label(), true, theme));
+                }
             }
         }
 
@@ -1555,6 +1569,66 @@ mod tests {
             !narrow_header.contains("Today"),
             "the other ranges step aside rather than clip: {narrow_header}"
         );
+    }
+
+    #[test]
+    fn the_sessions_tab_and_active_range_never_merge_into_one_pill() {
+        for width in [CONTENT_WIDTH, 100, 50] {
+            let app = app_with(Page::Sessions, TimeRange::All, vec![test_event()]);
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+
+            let header_y = (0..buffer.area.height)
+                .find(|&y| {
+                    let row: String = (0..buffer.area.width)
+                        .map(|x| buffer.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                        .collect();
+                    row.contains("Sessions")
+                })
+                .expect("header row is drawn");
+            let row: String = (0..buffer.area.width)
+                .map(|x| {
+                    buffer
+                        .cell((x, header_y))
+                        .map(|c| c.symbol())
+                        .unwrap_or(" ")
+                })
+                .collect();
+
+            let cells: Vec<&str> = (0..buffer.area.width)
+                .map(|x| buffer.cell((x, header_y)).map(|c| c.symbol()).unwrap_or(" "))
+                .collect();
+            let find_cell_seq = |needle: &str| -> usize {
+                let target: Vec<String> = needle.chars().map(|c| c.to_string()).collect();
+                (0..=cells.len().saturating_sub(target.len()))
+                    .find(|&i| {
+                        target
+                            .iter()
+                            .enumerate()
+                            .all(|(j, ch)| cells[i + j] == ch.as_str())
+                    })
+                    .unwrap_or_else(|| panic!("missing {needle:?} in {row:?}"))
+            };
+
+            let sessions_end = find_cell_seq("Sessions") + "Sessions".chars().count() + 1;
+            let all_start = find_cell_seq("All") - 1;
+            assert!(
+                all_start > sessions_end,
+                "expected a gap between Sessions and All at width {width}: {row:?}"
+            );
+            let gap_cells: Vec<_> = (sessions_end..all_start)
+                .filter_map(|x| buffer.cell((x as u16, header_y)))
+                .collect();
+            assert!(
+                gap_cells.iter().all(|c| c.bg != app.theme.tab_active_bg),
+                "gap cells must not carry active pill background at width {width}: {row:?}"
+            );
+            assert!(
+                gap_cells.iter().any(|c| c.symbol() == "│"),
+                "expected '│' separator between tabs and ranges at width {width}: {row:?}"
+            );
+        }
     }
 
     #[test]
