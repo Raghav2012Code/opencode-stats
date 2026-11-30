@@ -6,7 +6,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::analytics::model_stats::SessionUsageRow;
-use crate::ui::models::{PageContext, SearchState, render_list_page, render_metric_grid};
+use crate::ui::models::{ListRow, PageContext, SearchState, render_list_page, render_metric_grid};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::common::{pad_right, truncate_label};
 use crate::utils::formatting::{format_duration, format_price_summary, format_tokens};
@@ -51,8 +51,6 @@ struct SessionColumns {
 /// Every fixed column except the title and the row number: the marker, its leading space
 /// and the gaps between columns. See [`session_row`] for the exact layout.
 const FIXED_COLUMNS: usize = 10;
-const TITLE_MIN: usize = 4;
-const TITLE_MAX: usize = 30;
 
 fn session_columns(rows: &[SessionUsageRow], width: usize) -> SessionColumns {
     let widest = |values: Vec<String>, heading: &str| {
@@ -81,9 +79,7 @@ fn session_columns(rows: &[SessionUsageRow], width: usize) -> SessionColumns {
         rows.iter().map(|row| row.messages.to_string()).collect(),
         "Msgs",
     );
-    let title = width
-        .saturating_sub(FIXED_COLUMNS + number + cost + tokens + messages)
-        .clamp(TITLE_MIN, TITLE_MAX);
+    let title = width.saturating_sub(FIXED_COLUMNS + number + cost + tokens + messages);
     SessionColumns {
         number,
         title,
@@ -98,7 +94,7 @@ fn session_header(columns: &SessionColumns) -> String {
     format!(
         " {:>number$}  {}  {:>cost$}  {:>tokens$}  {:>messages$}",
         "#",
-        pad_right("Title", columns.title),
+        pad_right(&truncate_label("Title", columns.title), columns.title),
         "Cost",
         "Tokens",
         "Msgs",
@@ -109,12 +105,13 @@ fn session_header(columns: &SessionColumns) -> String {
     )
 }
 
-/// One session: the number, the title, then cost, tokens and messages.
+/// One session: the number, the title (prefixed for subagents), then cost, tokens and messages.
 fn session_row(columns: &SessionColumns, number: usize, row: &SessionUsageRow) -> String {
+    let title = row.display_name();
     format!(
         " {:>width$}  {}  {:>cost$}  {:>tokens$}  {:>messages$}",
         number,
-        pad_right(&truncate_label(&row.title, columns.title), columns.title),
+        pad_right(&truncate_label(&title, columns.title), columns.title),
         format_price_summary(&row.cost),
         format_tokens(row.total_tokens),
         row.messages,
@@ -643,5 +640,55 @@ mod tests {
         let dot_fg = buffer.cell((dot_x, focus_y)).unwrap().fg;
         assert_eq!(dot_fg, theme.accent);
         assert_ne!(dot_fg, theme.series_color(0));
+    }
+
+    #[test]
+    fn wide_tables_expand_session_titles_past_thirty_columns() {
+        let long_title = "Implement multi-source analytics aggregation pipeline";
+        let row = session_row_fixture("ses_wide", long_title, false);
+        let lines = sessions_cells(&[row], 110, 16);
+        let rendered = row_with(&lines, "Implement");
+        assert!(
+            text_of(rendered).contains(long_title),
+            "expected full title at 110 columns, got: {}",
+            text_of(rendered)
+        );
+    }
+
+    #[test]
+    fn narrow_tables_do_not_overflow_the_messages_column() {
+        let mut row = session_row_fixture("ses_narrow", "Long session title", false);
+        row.cost = priced(123_456);
+        row.total_tokens = 99_999;
+        row.messages = 4321;
+        let lines = sessions_cells(std::slice::from_ref(&row), 35, 16);
+        let header = row_with(&lines, "Msgs");
+        let rendered = row_with(&lines, "4321");
+        assert_eq!(
+            column_of(header, "Msgs") + 4,
+            column_of(rendered, "4321") + 4,
+            "Msgs stays aligned without clipping on a 35-col table:\n{}\n{}",
+            text_of(header),
+            text_of(rendered)
+        );
+        assert!(column_of(rendered, "4321") + 4 <= 35);
+
+        // Even narrower widths where title shrinks to 0 columns must not panic or misalign.
+        let ultra_narrow = sessions_cells(&[row], 25, 16);
+        assert!(!ultra_narrow.is_empty());
+    }
+
+    #[test]
+    fn table_rows_surface_the_subagent_marker_without_adding_a_sub_column() {
+        let parent = session_row_fixture("ses_parent", "Main task", false);
+        let child = session_row_fixture("ses_child", "Research task", true);
+        let lines = sessions_cells(&[parent, child], 70, 16);
+        let header = row_with(&lines, "Title");
+        let parent_line = row_with(&lines, "Main task");
+        let child_line = row_with(&lines, "Research task");
+
+        assert!(!text_of(header).contains("Sub"));
+        assert!(!text_of(parent_line).contains("◈"));
+        assert!(text_of(child_line).contains("◈ Research task"));
     }
 }
