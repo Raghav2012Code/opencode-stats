@@ -1,6 +1,6 @@
-oc-stats (0.0.1-1) unstable; urgency=medium
+oc-stats (1.8.7-1) unstable; urgency=medium
 
-  * Restart the version series at 0.0.1; earlier 1.x tags stay as history.
+  * Release the 16 commits since 1.8.6 as 1.8.7.
   * UI: fix repeat keys, Esc handling and cleanup, event-driven redraws and
     day rollover, navigation, mouse input, --fullscreen and exit art.
   * UI: keep header/footer on short terminals, wrap notices, and separate page
