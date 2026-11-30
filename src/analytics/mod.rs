@@ -114,18 +114,11 @@ pub fn build_snapshot_view(
     for event in &filtered_events {
         update_price_summary(&mut total_cost, pricing, event, zero_cost_behavior);
     }
-    let mut session_ids =
-        filter_session_ids(data, &filtered_events, &filtered_messages, range, today);
-    // The records table knows no projects, so a session it names can still belong to a
-    // project the filter hides: intersect, or the counts would describe other sessions.
-    if let Some(allowed) = &project_sessions {
-        session_ids.retain(|id| allowed.contains(id));
-    }
-    // The same messages the list pages count: dated in the range and inside the view, so
-    // the overview's totals equal the sums over the model, provider and session rows. A
-    // turn with no model or provider attached counts toward its session's dominant row;
-    // only turns in sessions without usage stay overview- and sessions-only. Compaction
-    // digests are usage, not conversation, and are not counted here.
+    // The same messages and sessions the list pages count: dated in the range and inside
+    // the view, so the overview's totals equal the sums over the model, provider and
+    // session rows. A turn with no model or provider attached counts toward its session's
+    // dominant row; only turns in sessions without usage stay overview- and sessions-only.
+    // Compaction digests are usage, not conversation, and are not counted as messages.
     let messages = filtered_messages
         .iter()
         .filter(|message| matches!(message.role.as_deref(), Some("assistant") | Some("user")))
@@ -134,7 +127,14 @@ pub fn build_snapshot_view(
         .iter()
         .filter(|message| message.role.as_deref() == Some("user"))
         .count();
-    let sessions = session_ids.len();
+    let session_rows = build_session_rows(
+        &filtered_events,
+        &filtered_messages,
+        pricing,
+        zero_cost_behavior,
+        today,
+    );
+    let sessions = session_rows.len();
     let models_used = filtered_events
         .iter()
         .map(|event| event.model_id.clone())
@@ -190,13 +190,7 @@ pub fn build_snapshot_view(
         chart,
         providers,
         provider_chart,
-        sessions: build_session_rows(
-            &filtered_events,
-            &filtered_messages,
-            pricing,
-            zero_cost_behavior,
-            today,
-        ),
+        sessions: session_rows,
         heatmap,
     };
 
@@ -304,37 +298,6 @@ fn filter_messages(
                 .activity_date()
                 .is_some_and(|date| crate::utils::time::in_range(date, range, today))
         })
-        .collect()
-}
-
-fn filter_session_ids(
-    data: &AppData,
-    filtered_events: &[&UsageEvent],
-    filtered_messages: &[&MessageRecord],
-    range: TimeRange,
-    today: NaiveDate,
-) -> BTreeSet<String> {
-    let session_ids = data
-        .session_records
-        .iter()
-        .filter(|session| {
-            crate::utils::time::in_range(session.updated_at.date_naive(), range, today)
-        })
-        .map(|session| session.session_id.clone())
-        .collect::<BTreeSet<_>>();
-
-    if !session_ids.is_empty() {
-        return session_ids;
-    }
-
-    filtered_events
-        .iter()
-        .map(|event| event.session_id.clone())
-        .chain(
-            filtered_messages
-                .iter()
-                .map(|message| message.session_id.clone()),
-        )
         .collect()
 }
 
@@ -1059,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_prefers_session_records_for_session_count() {
+    fn overview_ignores_empty_session_records_without_activity() {
         let created_at = Local
             .with_ymd_and_hms(2026, 3, 12, 9, 30, 0)
             .single()
@@ -1089,7 +1052,199 @@ mod tests {
 
         let snapshot = build_snapshot(&data, &pricing, TimeRange::All, ZeroCostBehavior::KeepZero);
 
-        assert_eq!(snapshot.overview.sessions, 1);
+        assert_eq!(snapshot.overview.sessions, 0);
+        assert!(snapshot.sessions.is_empty());
+    }
+
+    #[test]
+    fn mixed_recorded_and_unrecorded_active_sessions_agree_with_session_rows() {
+        let today = current_local_date();
+        let at_days_ago = |days_ago: i64| {
+            (today - chrono::Duration::days(days_ago))
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .unwrap()
+        };
+        let in_range = at_days_ago(0);
+        let stale = at_days_ago(30);
+
+        let mut recorded_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 10);
+        recorded_event.session_id = "ses_recorded".to_string();
+        recorded_event.session_started_at = Some(in_range);
+        recorded_event.created_at = Some(in_range);
+        recorded_event.completed_at = Some(in_range);
+
+        let mut unrecorded_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 20);
+        unrecorded_event.session_id = "ses_no_record".to_string();
+        unrecorded_event.session_started_at = None;
+        unrecorded_event.created_at = Some(in_range);
+        unrecorded_event.completed_at = Some(in_range);
+
+        let mut out_of_range_record_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 30);
+        out_of_range_record_event.session_id = "ses_stale_record".to_string();
+        out_of_range_record_event.session_started_at = Some(stale);
+        out_of_range_record_event.created_at = Some(in_range);
+        out_of_range_record_event.completed_at = Some(in_range);
+
+        let data = AppData {
+            events: vec![recorded_event, unrecorded_event, out_of_range_record_event],
+            messages: vec![MessageRecord {
+                session_id: "ses_user_only".to_string(),
+                role: Some("user".to_string()),
+                provider_id: None,
+                model_id: None,
+                created_at: Some(in_range),
+            }],
+            session_records: vec![
+                SessionRecord {
+                    session_id: "ses_recorded".to_string(),
+                    created_at: in_range,
+                    updated_at: in_range,
+                },
+                SessionRecord {
+                    session_id: "ses_stale_record".to_string(),
+                    created_at: stale,
+                    updated_at: stale,
+                },
+                SessionRecord {
+                    session_id: "ses_empty_record".to_string(),
+                    created_at: in_range,
+                    updated_at: in_range,
+                },
+            ],
+            import_stats: ImportStats::default(),
+        };
+
+        let snapshot = build_snapshot(
+            &data,
+            &empty_catalog(),
+            TimeRange::Last7Days,
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert_eq!(snapshot.overview.sessions, 4);
+        assert_eq!(snapshot.sessions.len(), 4);
+        assert_eq!(snapshot.overview.messages, 1);
+        assert_eq!(snapshot.overview.prompts, 1);
+        assert_eq!(snapshot.models.len(), 1);
+        assert_eq!(snapshot.providers.len(), 1);
+        let ids: Vec<&str> = snapshot.sessions.iter().map(|row| row.id.as_str()).collect();
+        assert!(ids.contains(&"ses_recorded"));
+        assert!(ids.contains(&"ses_no_record"));
+        assert!(ids.contains(&"ses_stale_record"));
+        assert!(ids.contains(&"ses_user_only"));
+        assert!(!ids.contains(&"ses_empty_record"));
+    }
+
+    #[test]
+    fn project_view_does_not_count_archived_or_empty_sessions_updated_in_range() {
+        let today = current_local_date();
+        let in_range = today
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap();
+        let old = (today - chrono::Duration::days(30))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap();
+
+        let mut old_demo_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 10);
+        old_demo_event.session_id = "ses_old_demo".to_string();
+        old_demo_event.project_name = Some("demo".to_string());
+        old_demo_event.session_started_at = Some(old);
+        old_demo_event.created_at = Some(old);
+        old_demo_event.completed_at = Some(old);
+
+        let mut other_active_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 25);
+        other_active_event.session_id = "ses_other_active".to_string();
+        other_active_event.project_name = Some("other".to_string());
+        other_active_event.session_started_at = Some(in_range);
+        other_active_event.created_at = Some(in_range);
+        other_active_event.completed_at = Some(in_range);
+
+        let data = AppData {
+            events: vec![old_demo_event, other_active_event],
+            messages: Vec::new(),
+            session_records: vec![SessionRecord {
+                session_id: "ses_old_demo".to_string(),
+                created_at: old,
+                updated_at: in_range,
+            }],
+            import_stats: ImportStats::default(),
+        };
+
+        let snapshot = super::build_snapshot_view(
+            &data,
+            &empty_catalog(),
+            TimeRange::Last7Days,
+            ZeroCostBehavior::KeepZero,
+            project_view("demo"),
+        );
+
+        assert_eq!(snapshot.overview.sessions, 0);
+        assert!(snapshot.sessions.is_empty());
+        assert_eq!(snapshot.overview.total_tokens, 0);
+    }
+
+    #[test]
+    fn hermes_pi_and_compaction_events_agree_across_overview_and_session_rows() {
+        let today = current_local_date();
+        let in_range = today
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap();
+
+        let mut hermes_event = event_with("deepseek-v4.1-flash", "openrouter", None, 100);
+        hermes_event.session_id = "hermes:missing-started-at".to_string();
+        hermes_event.session_started_at = None;
+        hermes_event.created_at = Some(in_range);
+        hermes_event.completed_at = Some(in_range);
+
+        let mut pi_event = event_with("space-bunny-free", "opencode-go", Some(Decimal::ZERO), 50);
+        pi_event.session_id = "pi:uuid-1".to_string();
+        pi_event.session_started_at = Some(in_range);
+        pi_event.created_at = Some(in_range);
+        pi_event.completed_at = None;
+
+        let mut compaction_event = event_with("gpt-5", "openai", Some(Decimal::ONE), 25);
+        compaction_event.session_id = "ses_compaction".to_string();
+        compaction_event.session_started_at = Some(in_range);
+        compaction_event.created_at = Some(in_range);
+        compaction_event.completed_at = Some(in_range);
+
+        let data = AppData {
+            events: vec![hermes_event, pi_event, compaction_event],
+            messages: vec![MessageRecord {
+                session_id: "ses_compaction".to_string(),
+                role: Some("compaction".to_string()),
+                provider_id: Some("openai".to_string()),
+                model_id: Some("gpt-5".to_string()),
+                created_at: Some(in_range),
+            }],
+            session_records: vec![SessionRecord {
+                session_id: "pi:uuid-1".to_string(),
+                created_at: in_range,
+                updated_at: in_range,
+            }],
+            import_stats: ImportStats::default(),
+        };
+
+        let snapshot = build_snapshot(
+            &data,
+            &empty_catalog(),
+            TimeRange::Last7Days,
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert_eq!(snapshot.overview.sessions, 3);
+        assert_eq!(snapshot.sessions.len(), 3);
+        assert_eq!(snapshot.overview.messages, 0);
+        assert_eq!(snapshot.overview.prompts, 0);
+        assert_eq!(snapshot.overview.total_tokens, 175);
     }
 
     #[test]

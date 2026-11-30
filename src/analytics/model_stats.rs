@@ -243,9 +243,10 @@ fn build_rows(
     rows
 }
 
-/// One row per session in `events`, ordered by cost descending. Message and prompt
-/// counts come from `messages` (all roles, not just ones with a model attached), so a
-/// session with usage but no prompts still appears.
+/// One row per session with usage in `events` or conversation turns in `messages`, ordered
+/// by cost descending. Message and prompt counts come from `messages` (`user` and `assistant`
+/// turns, not just ones with a model attached), so a session with usage but no prompts, or
+/// a user-only session with no usage, still appears.
 pub fn build_session_rows(
     events: &[&UsageEvent],
     messages: &[&MessageRecord],
@@ -270,10 +271,15 @@ pub fn build_session_rows(
     let mut grouped = BTreeMap::<String, SessionAccumulator>::new();
 
     for message in messages {
-        let entry = grouped.entry(message.session_id.clone()).or_default();
         match message.role.as_deref() {
-            Some("assistant") => entry.messages += 1,
+            Some("assistant") => {
+                grouped
+                    .entry(message.session_id.clone())
+                    .or_default()
+                    .messages += 1;
+            }
             Some("user") => {
+                let entry = grouped.entry(message.session_id.clone()).or_default();
                 entry.messages += 1;
                 entry.prompts += 1;
             }
@@ -972,6 +978,28 @@ mod tests {
         assert_eq!(rows[0].messages, 1);
         assert_eq!(rows[0].project, "Unknown project");
         assert!(rows[0].title.starts_with("Session "));
+    }
+
+    #[test]
+    fn user_only_session_appears_while_compaction_only_message_without_usage_does_not() {
+        let user_only = session_message("ses_user", "user");
+        let compaction_only = session_message("ses_compaction", "compaction");
+        let borrowed_messages = [&user_only, &compaction_only];
+        let no_events: Vec<&UsageEvent> = Vec::new();
+
+        let rows = super::build_session_rows(
+            &no_events,
+            &borrowed_messages,
+            &empty_pricing(),
+            ZeroCostBehavior::KeepZero,
+            NaiveDate::from_ymd_opt(2026, 3, 12).unwrap(),
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "ses_user");
+        assert_eq!(rows[0].messages, 1);
+        assert_eq!(rows[0].prompts, 1);
+        assert_eq!(rows[0].total_tokens, 0);
     }
 
     #[test]
