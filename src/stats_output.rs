@@ -70,6 +70,7 @@ pub fn stats_json(snapshot: &AnalyticsSnapshot, range: TimeRange) -> serde_json:
             "prompts": overview.prompts,
             "models": overview.models_used,
             "active_days": overview.active_days,
+            "active_days_span": overview.active_days_span,
             "current_streak": overview.current_streak,
             "longest_streak": overview.longest_streak,
         },
@@ -113,6 +114,7 @@ fn usage_row_json(row: &UsageRow) -> serde_json::Value {
         "prompts": row.prompts,
         "active_days": row.active_days,
         "percentage": row.percentage,
+        "p50_output_tokens_per_second": row.p50_output_tokens_per_second,
     })
 }
 
@@ -140,13 +142,14 @@ fn session_row_json(row: &SessionUsageRow) -> serde_json::Value {
 /// overview, model and provider. Every row has the same columns, so the output opens
 /// directly in a spreadsheet:
 ///
-/// `range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage`
+/// `range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage,cost_missing,active_days_span,p50_output_tokens_per_second`
 ///
-/// Costs are plain decimals and percentages keep two decimals. The `models` column
-/// applies to the overview row only, `title` to session rows and `percentage` to model,
-/// provider and session rows; `current_streak` applies to the overview row only and
-/// `longest_streak` to overview and session rows; the others stay empty so every row
-/// keeps the same columns.
+/// Costs are plain decimals and percentages and token rates keep two decimals. The
+/// `models` and `active_days_span` columns apply to the overview row only, `title` to
+/// session rows, `percentage` to model, provider and session rows, and
+/// `p50_output_tokens_per_second` to model and provider rows when known; `current_streak`
+/// applies to the overview row only, `longest_streak` to overview and session rows, and
+/// `cost_missing` to all rows; the others stay empty so every row keeps the same columns.
 /// Fields containing a comma, double quote, carriage return or newline are quoted per
 /// RFC 4180, with inner quotes doubled. The heatmap window is not tabular and lives
 /// only in [`stats_json`].
@@ -154,7 +157,7 @@ pub fn stats_csv(snapshot: &AnalyticsSnapshot, range: TimeRange) -> String {
     let overview = &snapshot.overview;
     let name = range.cli_name();
     let mut rows = vec![format!(
-        "{},overview,,,{},{},{},{},{},{},{},{},{},{},{},{},",
+        "{},overview,,,{},{},{},{},{},{},{},{},{},{},{},{},,{},{},",
         name,
         overview.total_tokens,
         overview.input_tokens,
@@ -168,6 +171,8 @@ pub fn stats_csv(snapshot: &AnalyticsSnapshot, range: TimeRange) -> String {
         overview.active_days,
         overview.current_streak,
         overview.longest_streak,
+        overview.total_cost.missing,
+        overview.active_days_span,
     )];
     for (section, id, title, row) in snapshot
         .models
@@ -198,6 +203,11 @@ pub fn stats_csv(snapshot: &AnalyticsSnapshot, range: TimeRange) -> String {
             String::new(),
             String::new(),
             format!("{:.2}", row.percentage),
+            row.cost.missing.to_string(),
+            String::new(),
+            row.p50_output_tokens_per_second
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_default(),
         ];
         rows.push(fields.join(","));
     }
@@ -220,12 +230,15 @@ pub fn stats_csv(snapshot: &AnalyticsSnapshot, range: TimeRange) -> String {
             String::new(),
             row.longest_streak.to_string(),
             format!("{:.2}", row.percentage),
+            row.cost.missing.to_string(),
+            String::new(),
+            String::new(),
         ];
         rows.push(fields.join(","));
     }
 
     let mut output = String::from(
-        "range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage\n",
+        "range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage,cost_missing,active_days_span,p50_output_tokens_per_second\n",
     );
     for row in rows {
         output.push_str(&row);
@@ -447,13 +460,13 @@ mod tests {
 
         assert_eq!(
             lines.next().unwrap(),
-            "range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage",
+            "range,section,id,title,tokens,input,output,cache,cost,sessions,messages,prompts,models,active_days,current_streak,longest_streak,percentage,cost_missing,active_days_span,p50_output_tokens_per_second",
         );
         // Overview + one model + one provider.
         let body = lines.collect::<Vec<_>>();
         assert_eq!(body.len(), 3);
         for line in &body {
-            assert_eq!(field_count(line), 17, "uniform columns: {line}");
+            assert_eq!(field_count(line), 20, "uniform columns: {line}");
         }
     }
 
@@ -468,12 +481,12 @@ mod tests {
         let output = stats_csv(&snapshot, TimeRange::Today);
 
         assert!(output.starts_with("range,section,id,title,"));
-        assert!(output.contains("today,overview,,,130,100,20,10,1.23,2,5,2,1,1,1,1,"));
+        assert!(output.contains("today,overview,,,130,100,20,10,1.23,2,5,2,1,1,1,1,,false,1,"));
         assert!(output.contains(
-            "today,model,\"acme, \"\"quoted\"\"\nmodel\",,130,100,20,10,1.23,2,4,1,,1,,,75.00"
+            "today,model,\"acme, \"\"quoted\"\"\nmodel\",,130,100,20,10,1.23,2,4,1,,1,,,75.00,false,,"
         ));
         assert!(output.contains(
-            "today,provider,\"acme \"\"quoted\"\" provider\",,130,100,20,10,1.23,2,4,1,,1,,,75.00"
+            "today,provider,\"acme \"\"quoted\"\" provider\",,130,100,20,10,1.23,2,4,1,,1,,,75.00,false,,"
         ));
         assert!(output.ends_with('\n'));
     }
@@ -494,10 +507,10 @@ mod tests {
 
         let output = stats_csv(&snapshot, TimeRange::Today);
         assert!(output.contains(
-            "today,session,ses_1,\"Big, \"\"quoted\"\" job\",130,100,20,10,1.23,,4,1,,1,,1,75.00"
+            "today,session,ses_1,\"Big, \"\"quoted\"\" job\",130,100,20,10,1.23,,4,1,,1,,1,75.00,false,,"
         ));
         for line in output.lines().skip(1) {
-            assert_eq!(field_count(line), 17, "uniform columns: {line}");
+            assert_eq!(field_count(line), 20, "uniform columns: {line}");
         }
     }
 
@@ -510,6 +523,7 @@ mod tests {
         assert_eq!(value["overview"]["tokens"], 130);
         assert_eq!(value["overview"]["sessions"], 2);
         assert_eq!(value["overview"]["active_days"], 1);
+        assert_eq!(value["overview"]["active_days_span"], 1);
         assert_eq!(value["overview"]["current_streak"], 1);
         assert_eq!(value["overview"]["longest_streak"], 1);
         assert_eq!(value["models"].as_array().unwrap().len(), 1);
@@ -521,6 +535,54 @@ mod tests {
         assert_eq!(value["heatmap"]["weeks"][0][1]["intensity"], 3);
         assert_eq!(value["heatmap"]["weeks"][0][1]["is_future"], true);
         assert_eq!(value["heatmap"]["month_labels"][0]["label"], "Oct");
+    }
+
+    #[test]
+    fn json_and_csv_expose_cost_missing_active_days_span_and_p50_rate() {
+        let mut snapshot = synthetic_snapshot();
+        snapshot.overview.active_days_span = 14;
+        snapshot.overview.total_cost.missing = true;
+
+        let mut fast_model = row("fast-model", 100, rust_decimal::Decimal::new(50, 2));
+        fast_model.cost.missing = true;
+        fast_model.p50_output_tokens_per_second = Some(42.34);
+
+        let slow_model = row("unmeasured-model", 30, rust_decimal::Decimal::new(73, 2));
+        snapshot.models = vec![fast_model, slow_model];
+
+        let mut provider = row("fast-provider", 130, rust_decimal::Decimal::new(123, 2));
+        provider.p50_output_tokens_per_second = Some(18.5);
+        snapshot.providers = vec![provider];
+
+        let mut session = session_row("ses_missing", "Partial pricing");
+        session.cost.missing = true;
+        snapshot.sessions = vec![session];
+
+        let value = stats_json(&snapshot, TimeRange::Last7Days);
+        assert_eq!(value["overview"]["active_days_span"], 14);
+        assert_eq!(value["overview"]["cost"]["missing"], true);
+        assert_eq!(value["models"][0]["cost"]["missing"], true);
+        assert_eq!(value["models"][0]["p50_output_tokens_per_second"], 42.34);
+        assert_eq!(value["models"][1]["cost"]["missing"], false);
+        assert_eq!(
+            value["models"][1]["p50_output_tokens_per_second"],
+            serde_json::Value::Null
+        );
+        assert_eq!(value["providers"][0]["cost"]["missing"], false);
+        assert_eq!(value["providers"][0]["p50_output_tokens_per_second"], 18.5);
+        assert_eq!(value["sessions"][0]["cost"]["missing"], true);
+
+        let csv = stats_csv(&snapshot, TimeRange::Last7Days);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 6);
+        for line in &lines {
+            assert_eq!(field_count(line), 20, "uniform columns: {line}");
+        }
+        assert!(lines[1].ends_with(",1,,true,14,"));
+        assert!(lines[2].ends_with(",75.00,true,,42.34"));
+        assert!(lines[3].ends_with(",75.00,false,,"));
+        assert!(lines[4].ends_with(",75.00,false,,18.50"));
+        assert!(lines[5].ends_with(",1,75.00,true,,"));
     }
 
     #[test]
