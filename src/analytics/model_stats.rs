@@ -356,19 +356,74 @@ pub fn build_session_rows(
     rows
 }
 
-pub fn chart_with_focus(chart: &ModelChartData, focused_model_id: Option<&str>) -> ModelChartData {
-    let mut series = chart.series.clone();
+/// How many series the comparison chart shows alongside a focused row.
+const COMPARE_SERIES_LIMIT: usize = 5;
 
-    if let Some(model_id) = focused_model_id
-        && let Some(index) = series.iter().position(|series| series.model_id == model_id)
-    {
-        let focused = series.remove(index);
-        series.push(focused);
+/// Controls which series are plotted and how the Y-axis is scaled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChartScope {
+    /// Plot only the focused series and scale the Y-axis to its own peak so smaller
+    /// models and providers are never flattened against zero by larger ones.
+    #[default]
+    Focused,
+    /// Compare the leading series alongside the focused one, scaled to their shared peak.
+    Compare,
+}
+
+impl ChartScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Focused => Self::Compare,
+            Self::Compare => Self::Focused,
+        }
     }
+
+    pub fn hint_label(self) -> &'static str {
+        match self {
+            Self::Focused => "c compare",
+            Self::Compare => "c focused",
+        }
+    }
+}
+
+pub fn chart_with_focus(
+    chart: &ModelChartData,
+    focused_model_id: Option<&str>,
+    scope: ChartScope,
+) -> ModelChartData {
+    let series: Vec<ModelChartSeries> = match scope {
+        ChartScope::Focused => focused_model_id
+            .and_then(|model_id| chart.series.iter().find(|s| s.model_id == model_id))
+            .cloned()
+            .into_iter()
+            .collect(),
+        ChartScope::Compare => {
+            let mut selected: Vec<ModelChartSeries> = chart
+                .series
+                .iter()
+                .take(COMPARE_SERIES_LIMIT)
+                .cloned()
+                .collect();
+            if let Some(model_id) = focused_model_id {
+                if let Some(index) = selected.iter().position(|s| s.model_id == model_id) {
+                    let focused = selected.remove(index);
+                    selected.push(focused);
+                } else if let Some(focused) = chart.series.iter().find(|s| s.model_id == model_id) {
+                    selected.push(focused.clone());
+                }
+            }
+            selected
+        }
+    };
+
+    let y_max = series
+        .iter()
+        .flat_map(|s| s.points.iter().map(|(_, y)| *y))
+        .fold(1.0_f64, f64::max);
 
     ModelChartData {
         x_bounds: chart.x_bounds,
-        y_bounds: chart.y_bounds,
+        y_bounds: [0.0, y_max],
         x_labels: chart.x_labels.clone(),
         series,
     }
@@ -1136,5 +1191,61 @@ mod tests {
         let labels: Vec<String> = ticks.into_iter().map(super::format_tick_label).collect();
         assert_eq!(top, 1_500_000_000.0);
         assert_eq!(labels, vec!["0", "500M", "1B", "1.5B"]);
+    }
+
+    fn chart_with_peaks(peaks: &[(&str, f64)]) -> super::ModelChartData {
+        let global_max = peaks.iter().map(|(_, peak)| *peak).fold(1.0_f64, f64::max);
+        super::ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, global_max],
+            x_labels: vec!["Day 1".to_string(), "Day 2".to_string()],
+            series: peaks
+                .iter()
+                .enumerate()
+                .map(|(palette_index, (id, peak))| super::ModelChartSeries {
+                    model_id: (*id).to_string(),
+                    palette_index,
+                    points: vec![(0.0, 0.0), (1.0, *peak)],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn focused_chart_scope_isolates_and_rescales_to_the_selected_series() {
+        let chart = chart_with_peaks(&[("giant", 2_000_000_000.0), ("tiny", 5_000_000.0)]);
+
+        let focused = super::chart_with_focus(&chart, Some("tiny"), super::ChartScope::Focused);
+        assert_eq!(focused.series.len(), 1);
+        assert_eq!(focused.series[0].model_id, "tiny");
+        assert_eq!(focused.series[0].palette_index, 1);
+        assert_eq!(focused.y_bounds, [0.0, 5_000_000.0]);
+
+        let none = super::chart_with_focus(&chart, None, super::ChartScope::Focused);
+        assert!(none.series.is_empty());
+        assert_eq!(none.y_bounds, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn compare_chart_scope_limits_to_top_five_plus_focused_on_top() {
+        let chart = chart_with_peaks(&[
+            ("m1", 2_000_000_000.0),
+            ("m2", 800_000_000.0),
+            ("m3", 400_000_000.0),
+            ("m4", 200_000_000.0),
+            ("m5", 100_000_000.0),
+            ("m6", 50_000_000.0),
+            ("m7", 10_000_000.0),
+        ]);
+
+        // Focusing #7 adds it on top of the top 5 without pulling in #6.
+        let compared = super::chart_with_focus(&chart, Some("m7"), super::ChartScope::Compare);
+        let ids: Vec<&str> = compared
+            .series
+            .iter()
+            .map(|s| s.model_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3", "m4", "m5", "m7"]);
+        assert_eq!(compared.y_bounds, [0.0, 2_000_000_000.0]);
     }
 }

@@ -29,6 +29,7 @@ pub fn render_sessions(
             focused_index,
             search,
             empty_note: project,
+            extra_hint: None,
         },
         theme,
         |frame, body, focus| render_session_table(frame, body, rows, focus, theme),

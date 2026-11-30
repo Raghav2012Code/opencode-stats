@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::analytics::AnalyticsSnapshot;
-use crate::analytics::model_stats::{SessionUsageRow, UsageRow, chart_with_focus};
+use crate::analytics::model_stats::{ChartScope, SessionUsageRow, UsageRow, chart_with_focus};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::common::{metric_line_within, truncate_label, two_columns};
 use crate::ui::widgets::linechart::render_chart;
@@ -231,6 +231,7 @@ fn truncate_query_left(query: &str, max_width: u16) -> String {
 
 pub const MAX_QUERY_LEN: usize = 256;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_models(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
@@ -238,6 +239,7 @@ pub fn render_models(
     focused_index: usize,
     search: Option<&SearchState>,
     project: Option<&str>,
+    chart_scope: ChartScope,
     theme: &Theme,
 ) {
     render_list_page(
@@ -249,13 +251,14 @@ pub fn render_models(
             focused_index,
             search,
             empty_note: project,
+            extra_hint: Some(chart_scope.hint_label()),
         },
         theme,
         |frame, body, focus| {
             let focused_id = focus
                 .and_then(|index| snapshot.models.get(index))
                 .map(ListRow::row_id);
-            let chart = chart_with_focus(&snapshot.chart, focused_id);
+            let chart = chart_with_focus(&snapshot.chart, focused_id, chart_scope);
             render_chart(frame, body, &chart, theme);
         },
         |frame, area, row| render_detail(frame, area, row, theme),
@@ -324,6 +327,7 @@ pub(crate) struct PageContext<'a, R> {
     /// Names the active filter in the empty state, so an empty page never reads as
     /// missing data. `None` renders the plain empty state, exactly as before.
     pub(crate) empty_note: Option<&'a str>,
+    pub(crate) extra_hint: Option<&'a str>,
 }
 
 pub(crate) fn render_list_page<R, B, D>(
@@ -344,6 +348,7 @@ pub(crate) fn render_list_page<R, B, D>(
         focused_index,
         search,
         empty_note,
+        extra_hint,
     } = page;
 
     let [body_area, spacer1, header_area, spacer2, detail_area, _] = Layout::default()
@@ -377,7 +382,14 @@ pub(crate) fn render_list_page<R, B, D>(
         );
     } else if let Some(row) = effective_focus.and_then(|index| rows.get(index)) {
         frame.render_widget(
-            Paragraph::new(focus_line(row, focused_index, rows.len(), theme)),
+            Paragraph::new(focus_line(
+                row,
+                focused_index,
+                rows.len(),
+                header_area.width,
+                extra_hint,
+                theme,
+            )),
             header_area,
         );
         frame.render_widget(Paragraph::new(""), spacer2);
@@ -399,28 +411,50 @@ fn focus_line(
     row: &impl ListRow,
     focused_index: usize,
     total_rows: usize,
+    max_width: u16,
+    extra_hint: Option<&str>,
     theme: &Theme,
 ) -> Line<'static> {
     let total = total_rows.max(1);
-    Line::from(vec![
+    let pct = format!("  ({:.2}%)", row.row_percentage());
+    let pos = format!(" | {}/{}", focused_index.min(total - 1) + 1, total);
+
+    let mut hints: Vec<&str> = vec!["j/k ↑/↓", "f find"];
+    if let Some(extra) = extra_hint {
+        hints.push(extra);
+    }
+
+    let min_name_budget = 12usize;
+    let fixed_prefix_w = 4usize; // "  ● "
+    let base_suffix_w = UnicodeWidthStr::width(pct.as_str()) + UnicodeWidthStr::width(pos.as_str());
+    let total_hints_width =
+        |hints: &[&str]| -> usize { hints.iter().map(|h| 3 + UnicodeWidthStr::width(*h)).sum() };
+    while !hints.is_empty() {
+        let hints_w = total_hints_width(&hints);
+        if fixed_prefix_w + min_name_budget + base_suffix_w + hints_w <= max_width as usize {
+            break;
+        }
+        hints.pop();
+    }
+
+    let hints_w = total_hints_width(&hints);
+    let name_budget = (max_width as usize)
+        .saturating_sub(fixed_prefix_w + base_suffix_w + hints_w)
+        .max(1);
+
+    let mut spans = vec![
         Span::styled(
-            format!("  ● {}", truncate_label(&row.display_name(), 26)),
+            format!("  ● {}", truncate_label(&row.display_name(), name_budget)),
             Style::default().fg(theme.series_color(focused_index)),
         ),
-        Span::styled(
-            format!("  ({:.2}%)", row.row_percentage()),
-            theme.muted_style(),
-        ),
-        Span::styled(" | ", theme.muted_style()),
-        Span::styled(
-            format!("{}/{}", focused_index.min(total - 1) + 1, total),
-            theme.muted_style(),
-        ),
-        Span::styled(" | ", theme.muted_style()),
-        Span::styled("j/k ↑/↓", theme.muted_style()),
-        Span::styled(" | ", theme.muted_style()),
-        Span::styled("f find", theme.muted_style()),
-    ])
+        Span::styled(pct, theme.muted_style()),
+        Span::styled(pos, theme.muted_style()),
+    ];
+    for hint in hints {
+        spans.push(Span::styled(" | ", theme.muted_style()));
+        spans.push(Span::styled(hint.to_string(), theme.muted_style()));
+    }
+    Line::from(spans)
 }
 
 /// The one metric grid every page's detail pane uses: label and value pairs laid out
@@ -475,6 +509,7 @@ fn render_detail(frame: &mut ratatui::Frame<'_>, area: Rect, row: &UsageRow, the
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_providers(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
@@ -482,6 +517,7 @@ pub fn render_providers(
     focused_index: usize,
     search: Option<&SearchState>,
     project: Option<&str>,
+    chart_scope: ChartScope,
     theme: &Theme,
 ) {
     render_list_page(
@@ -493,13 +529,14 @@ pub fn render_providers(
             focused_index,
             search,
             empty_note: project,
+            extra_hint: Some(chart_scope.hint_label()),
         },
         theme,
         |frame, body, focus| {
             let focused_id = focus
                 .and_then(|index| snapshot.providers.get(index))
                 .map(ListRow::row_id);
-            let chart = chart_with_focus(&snapshot.provider_chart, focused_id);
+            let chart = chart_with_focus(&snapshot.provider_chart, focused_id, chart_scope);
             render_chart(frame, body, &chart, theme);
         },
         |frame, area, row| render_detail(frame, area, row, theme),
@@ -644,7 +681,7 @@ fn render_search_overlay<R: ListRow>(
 mod tests {
     use super::{render_models, render_providers};
     use crate::analytics::heatmap_data::HeatmapData;
-    use crate::analytics::model_stats::{ModelChartData, UsageRow};
+    use crate::analytics::model_stats::{ChartScope, ModelChartData, ModelChartSeries, UsageRow};
     use crate::analytics::{AnalyticsSnapshot, OverviewStats};
     use crate::ui::theme::Theme;
     use crate::utils::pricing::PriceSummary;
@@ -707,12 +744,13 @@ mod tests {
         }
     }
 
-    fn list_lines(
+    fn list_lines_with_scope(
         snapshot: &AnalyticsSnapshot,
         providers_page: bool,
         focused: usize,
         search: Option<&super::SearchState>,
         project: Option<&str>,
+        chart_scope: ChartScope,
     ) -> Vec<String> {
         let theme = Theme::builtin_dark();
         let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
@@ -720,9 +758,27 @@ mod tests {
             .draw(|frame| {
                 let area = frame.area();
                 if providers_page {
-                    render_providers(frame, area, snapshot, focused, search, project, &theme);
+                    render_providers(
+                        frame,
+                        area,
+                        snapshot,
+                        focused,
+                        search,
+                        project,
+                        chart_scope,
+                        &theme,
+                    );
                 } else {
-                    render_models(frame, area, snapshot, focused, search, project, &theme);
+                    render_models(
+                        frame,
+                        area,
+                        snapshot,
+                        focused,
+                        search,
+                        project,
+                        chart_scope,
+                        &theme,
+                    );
                 }
             })
             .unwrap();
@@ -735,6 +791,23 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    fn list_lines(
+        snapshot: &AnalyticsSnapshot,
+        providers_page: bool,
+        focused: usize,
+        search: Option<&super::SearchState>,
+        project: Option<&str>,
+    ) -> Vec<String> {
+        list_lines_with_scope(
+            snapshot,
+            providers_page,
+            focused,
+            search,
+            project,
+            ChartScope::Focused,
+        )
     }
 
     fn page_text(snapshot: &AnalyticsSnapshot, providers_page: bool) -> String {
@@ -948,6 +1021,45 @@ mod tests {
         assert!(page_text(&empty, false).contains("No model activity in this time range."));
         assert!(page_text(&empty, true).contains("No provider activity in this time range."));
         // The sessions page has its own empty-state test in the sessions module.
+    }
+
+    #[test]
+    fn focused_mode_rescales_smaller_model_and_compare_shows_top_series() {
+        let mut snap = snapshot(
+            vec![
+                usage_row("giant", 2_000_000_000),
+                usage_row("tiny", 5_000_000),
+            ],
+            vec![],
+        );
+        snap.chart = ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, 2_000_000_000.0],
+            x_labels: vec!["Oct 1".to_string(), "Oct 2".to_string()],
+            series: vec![
+                ModelChartSeries {
+                    model_id: "giant".to_string(),
+                    palette_index: 0,
+                    points: vec![(0.0, 2_000_000_000.0), (1.0, 1_500_000_000.0)],
+                },
+                ModelChartSeries {
+                    model_id: "tiny".to_string(),
+                    palette_index: 1,
+                    points: vec![(0.0, 5_000_000.0), (1.0, 3_000_000.0)],
+                },
+            ],
+        };
+
+        let focused_text =
+            list_lines_with_scope(&snap, false, 1, None, None, ChartScope::Focused).join("\n");
+        assert!(focused_text.contains("5M"), "{focused_text}");
+        assert!(!focused_text.contains("2B"), "{focused_text}");
+        assert!(focused_text.contains("c compare"), "{focused_text}");
+
+        let compare_text =
+            list_lines_with_scope(&snap, false, 1, None, None, ChartScope::Compare).join("\n");
+        assert!(compare_text.contains("2B"), "{compare_text}");
+        assert!(compare_text.contains("c focused"), "{compare_text}");
     }
 
     fn search_ids() -> Vec<String> {

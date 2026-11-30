@@ -14,7 +14,7 @@ use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport, backe
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use crate::analytics::model_stats::UsageRow;
+use crate::analytics::model_stats::{ChartScope, UsageRow};
 use crate::analytics::view::View;
 use crate::analytics::{AnalyticsSnapshot, build_snapshot_view};
 use crate::cache::models_cache::{PricingCatalog, refresh_remote_models};
@@ -186,6 +186,7 @@ pub struct App {
     pub should_quit: bool,
     status_message: Option<StatusMessage>,
     pub focused_index: usize,
+    pub chart_scope: ChartScope,
     input_options: InputOptions,
     last_read: DateTime<Local>,
     pub search: Option<SearchState>,
@@ -261,6 +262,7 @@ impl App {
             should_quit: false,
             status_message: None,
             focused_index: 0,
+            chart_scope: ChartScope::default(),
             input_options,
             last_read: Local::now(),
             search: None,
@@ -603,6 +605,7 @@ impl App {
                     self.focused_index,
                     self.search.as_ref(),
                     self.view.project.as_deref(),
+                    self.chart_scope,
                     theme,
                 ),
                 Page::Providers => render_providers(
@@ -612,6 +615,7 @@ impl App {
                     self.focused_index,
                     self.search.as_ref(),
                     self.view.project.as_deref(),
+                    self.chart_scope,
                     theme,
                 ),
                 Page::Sessions => render_sessions(
@@ -851,6 +855,11 @@ impl App {
             KeyCode::Char('r') | KeyCode::Char('R') => self.start_reload(),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.should_quit = true;
+            }
+            KeyCode::Char('c')
+                if matches!(self.page, Page::Models | Page::Providers) =>
+            {
+                self.chart_scope = self.chart_scope.toggle();
             }
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.copy_current_page();
@@ -2255,6 +2264,31 @@ mod tests {
         let result = app.reload_updates.try_recv().expect("a reload is queued");
         app.finish_background_reload(result);
         assert!(!app.reload_in_flight);
+    }
+
+    #[test]
+    fn c_key_toggles_chart_scope_without_breaking_ctrl_c() {
+        let mut app = app_with(Page::Overview, TimeRange::All, vec![test_event()]);
+        assert_eq!(app.chart_scope, ChartScope::Focused);
+
+        // Ignored on Overview and Sessions.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.chart_scope, ChartScope::Focused);
+        app.set_page(Page::Sessions);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.chart_scope, ChartScope::Focused);
+
+        // Toggles on Models and Providers.
+        app.set_page(Page::Models);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.chart_scope, ChartScope::Compare);
+        app.set_page(Page::Providers);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.chart_scope, ChartScope::Focused);
+
+        // Ctrl+C still quits even on Models/Providers.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
     }
 
     use crate::analytics::build_snapshot;
