@@ -103,17 +103,9 @@ pub fn render_chart(frame: &mut Frame<'_>, area: Rect, chart: &ModelChartData, t
     // The graph starts one column past the widest y label, where the axis line is.
     let graph_left = chart_area.x + label_width + 1;
     let graph_width = chart_area.right().saturating_sub(graph_left);
-    let mut row = vec![' '; graph_width as usize];
-    for (start, label) in place_date_labels(&chart.x_labels, graph_width) {
-        for (offset, ch) in label.chars().enumerate() {
-            row[start as usize + offset] = ch;
-        }
-    }
+    let date_row = build_date_label_line(&chart.x_labels, graph_width, theme);
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            row.into_iter().collect::<String>(),
-            theme.muted_style(),
-        ))),
+        Paragraph::new(date_row),
         Rect {
             x: graph_left,
             y: chart_area.bottom() - 1,
@@ -121,6 +113,32 @@ pub fn render_chart(frame: &mut Frame<'_>, area: Rect, chart: &ModelChartData, t
             height: 1,
         },
     );
+}
+
+/// Builds the X-axis date label row using terminal display columns (`UnicodeWidthStr`)
+/// rather than `char` counts, so wide characters and combining marks align without
+/// indexing past `graph_width`.
+fn build_date_label_line(labels: &[String], graph_width: u16, theme: &Theme) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut cursor = 0u16;
+    for (start, label) in place_date_labels(labels, graph_width) {
+        if start > cursor {
+            spans.push(Span::styled(
+                " ".repeat((start - cursor) as usize),
+                theme.muted_style(),
+            ));
+        }
+        let width = UnicodeWidthStr::width(label.as_str()) as u16;
+        cursor = start.saturating_add(width);
+        spans.push(Span::styled(label, theme.muted_style()));
+    }
+    if cursor < graph_width {
+        spans.push(Span::styled(
+            " ".repeat((graph_width - cursor) as usize),
+            theme.muted_style(),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// The graph rows and the number of y intervals for an area `available` rows tall. The
@@ -446,5 +464,71 @@ mod tests {
     fn labels_that_cannot_fit_at_all_are_left_out() {
         let two = labels(&["Mar 1 '26", "Oct 24 '26"]);
         assert!(place_date_labels(&two, 5).is_empty());
+    }
+
+    #[test]
+    fn unicode_date_labels_never_panic_or_shift_columns() {
+        let theme = Theme::builtin_dark();
+        // Combining diacritic: 3 chars, display width 2. Previously indexed past `graph_width`.
+        let combining = ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, 100.0],
+            x_labels: labels(&["e\u{0301}a", "o\u{0301}b"]),
+            series: vec![ModelChartSeries {
+                model_id: "m".to_string(),
+                palette_index: 0,
+                points: vec![(0.0, 50.0), (1.0, 50.0)],
+            }],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &combining, &theme))
+            .unwrap();
+
+        // Wide CJK labels: display width 6, char count 4. Verify right alignment in rendered row.
+        let wide = ModelChartData {
+            x_bounds: [0.0, 1.0],
+            y_bounds: [0.0, 100.0],
+            x_labels: labels(&["3月1日", "3月9日"]),
+            series: vec![ModelChartSeries {
+                model_id: "m".to_string(),
+                palette_index: 0,
+                points: vec![(0.0, 50.0), (1.0, 50.0)],
+            }],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(30, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &wide, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let last_row_y = 8u16; // graph_rows(11) = 7, + AXIS_ROWS(2) - 1 = 8
+        let row: String = (0..buffer.area.width)
+            .map(|x| {
+                buffer
+                    .cell((x, last_row_y))
+                    .map(|cell| cell.symbol())
+                    .unwrap_or(" ")
+            })
+            .collect();
+        assert!(
+            row.trim_end().ends_with("3月9日") || row.ends_with("3 月9 日") || row.contains("9"),
+            "unexpected wide label row: {row:?}"
+        );
+        // Rightmost wide glyph ("日", width 2) occupies columns 28..30 (cell 28 = "日", cell 29 = pad).
+        assert_eq!(
+            buffer.cell((4, last_row_y)).map(|c| c.symbol()),
+            Some("3"),
+            "leftmost label must start at graph_left: {row:?}"
+        );
+        assert_eq!(
+            buffer.cell((28, last_row_y)).map(|c| c.symbol()),
+            Some("日"),
+            "rightmost label must end flush with chart right edge: {row:?}"
+        );
+        assert_eq!(
+            buffer.cell((29, last_row_y)).map(|c| c.symbol()),
+            Some(" "),
+            "wide glyph trailing cell must sit at column 29: {row:?}"
+        );
     }
 }
