@@ -546,16 +546,35 @@ fn nice_step(rough_step: f64) -> f64 {
     (nice * magnitude).round()
 }
 
+/// Formats a Y-axis tick value compactly while preserving fractional ticks so equal
+/// steps (e.g. `0, 500M, 1B, 1.5B`) are never rounded into uneven labels (`2B`).
 pub fn format_tick_label(value: f64) -> String {
-    if value >= 1_000_000_000.0 {
-        format!("{:.0}B", value / 1_000_000_000.0)
-    } else if value >= 1_000_000.0 {
-        format!("{:.0}M", value / 1_000_000.0)
-    } else if value >= 1_000.0 {
-        format!("{:.0}K", value / 1_000.0)
-    } else {
-        format!("{value:.0}")
+    if !value.is_finite() || value == 0.0 {
+        return "0".to_string();
     }
+    let (divisor, suffix) = if value >= 1_000_000_000.0 {
+        (1_000_000_000.0, "B")
+    } else if value >= 1_000_000.0 {
+        (1_000_000.0, "M")
+    } else if value >= 1_000.0 {
+        (1_000.0, "K")
+    } else {
+        (1.0, "")
+    };
+    format_scaled_tick(value / divisor, suffix)
+}
+
+fn format_scaled_tick(scaled: f64, suffix: &str) -> String {
+    let mut text = format!("{scaled:.2}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    format!("{text}{suffix}")
 }
 
 #[derive(Default)]
@@ -1099,8 +1118,23 @@ mod tests {
 
     #[test]
     fn large_tick_values_are_written_in_billions() {
-        assert_eq!(super::format_tick_label(150_000_000_000.0), "150B");
-        assert_eq!(super::format_tick_label(2_000_000_000.0), "2B");
+        assert_eq!(super::format_tick_label(0.0), "0");
+        assert_eq!(super::format_tick_label(500.0), "500");
+        assert_eq!(super::format_tick_label(1_000.0), "1K");
+        assert_eq!(super::format_tick_label(1_500.0), "1.5K");
+        assert_eq!(super::format_tick_label(2_500.0), "2.5K");
+        assert_eq!(super::format_tick_label(1_500_000.0), "1.5M");
         assert_eq!(super::format_tick_label(3_000_000.0), "3M");
+        assert_eq!(super::format_tick_label(1_500_000_000.0), "1.5B");
+        assert_eq!(super::format_tick_label(2_000_000_000.0), "2B");
+        assert_eq!(super::format_tick_label(150_000_000_000.0), "150B");
+    }
+
+    #[test]
+    fn equal_y_axis_steps_do_not_round_into_misleading_labels() {
+        let (ticks, top) = super::y_axis_ticks(1_400_000_000.0, 3);
+        let labels: Vec<String> = ticks.into_iter().map(super::format_tick_label).collect();
+        assert_eq!(top, 1_500_000_000.0);
+        assert_eq!(labels, vec!["0", "500M", "1B", "1.5B"]);
     }
 }

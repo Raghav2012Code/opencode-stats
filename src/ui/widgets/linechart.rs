@@ -229,6 +229,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fractional_y_axis_ticks_render_without_rounding_to_whole_units() {
+        let theme = Theme::builtin_dark();
+        let mut chart = sample_chart();
+        chart.y_bounds = [0.0, 1_400_000_000.0];
+        let mut terminal = Terminal::new(TestBackend::new(70, 11)).unwrap();
+        terminal
+            .draw(|frame| render_chart(frame, frame.area(), &chart, &theme))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = rows.join("\n");
+
+        for expected in ["1.5B", "1B", "500M", "0"] {
+            assert!(
+                rows.iter()
+                    .any(|row| row.trim_start().starts_with(expected)),
+                "missing y-axis label {expected:?} in:\n{joined}"
+            );
+        }
+        assert!(
+            !rows.iter().any(|row| row.trim_start().starts_with("2B")),
+            "1.5B must not round up to 2B:\n{joined}"
+        );
+    }
+
     fn labels(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
     }
