@@ -61,8 +61,9 @@ jobs:
           package=$(ls target/debian/*.deb)
           dpkg-deb -I "$package"
           dpkg-deb -f "$package" Architecture | grep -Fx "${{ matrix.arch }}"
-          dpkg-deb -c "$package" | grep -q "usr/bin/oc-stats"
-          dpkg-deb -c "$package" | grep -q "usr/share/doc/oc-stats/README.md"
+          dpkg-deb -c "$package" > package-contents.txt
+          grep -q "usr/bin/oc-stats" package-contents.txt
+          grep -q "usr/share/doc/oc-stats/README.md" package-contents.txt
 
       - name: Lint the package
         run: |
