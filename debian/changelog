@@ -1,3 +1,21 @@
+oc-stats (0.0.1-1) unstable; urgency=medium
+
+  * Restart the version series at 0.0.1; earlier 1.x tags stay as history.
+  * UI: fix repeat keys, Esc handling and cleanup, event-driven redraws and
+    day rollover, navigation, mouse input, --fullscreen and exit art.
+  * UI: keep header/footer on short terminals, wrap notices, and separate page
+    tabs from range pills.
+  * UI: adaptive session title width with a subagent marker, themed focus line,
+    UTF-8 search input and overlay truncation.
+  * UI: isolate focused chart series and rescale the Y-axis, width-aware date
+    labels, single-day charts and fractional tick formatting, solid chart lines.
+  * Export: CJK font fallback, uniform heatmap cells, project badge, export dir.
+  * Backend: busy_timeout, NOT EXISTS queries, resilient config load and an
+    atomic models cache.
+  * CLI: expose the cost flag, active_days_span and p50 rate in JSON/CSV.
+
+ -- Raghav Krishna <raghavgamerz670@gmail.com>  Mon, 30 Nov 2026 22:10:00 +0000
+
 oc-stats (1.8.6-1) unstable; urgency=medium
 
   * Linux .deb packages for amd64 and arm64.
