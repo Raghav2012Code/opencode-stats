@@ -172,6 +172,13 @@ where
 }
 
 fn write_png(image: &RgbaImage, path: &Path) -> PngArtifact {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        return PngArtifact::Failed(err.to_string());
+    }
     match image.save(path) {
         Ok(()) => PngArtifact::Written(path.display().to_string()),
         Err(err) => PngArtifact::Failed(err.to_string()),
@@ -439,5 +446,21 @@ mod tests {
         for (outcome, expected) in cases {
             assert_eq!(outcome.message(), expected);
         }
+    }
+
+    #[test]
+    fn creates_missing_parent_directories_when_writing_png() {
+        let dir = unique_temp_dir("share-nested");
+        let nested_dir = dir.join("oc-stats").join("exports");
+        let (outcome, _) = share(&nested_dir, 300, |_| {});
+
+        let expected = nested_dir.join("oc-stats-all-300.png");
+        assert_eq!(
+            outcome.png,
+            PngArtifact::Written(expected.display().to_string())
+        );
+        assert!(expected.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

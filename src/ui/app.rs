@@ -1000,19 +1000,29 @@ impl App {
     }
 
     /// Writes what is on screen — overview, model rows, provider rows and the heatmap
-    /// window, for the selected range — to timestamped CSV and JSON files in the working
+    /// window, for the selected range — to timestamped CSV and JSON files in the export
     /// directory, reusing the `stats` command's serializers so the two can never disagree.
     /// A failed write keeps the dashboard as it is and reports the failure.
     fn export_current_view(&mut self) {
+        let dir = default_export_dir();
+        self.export_current_view_to(&dir);
+    }
+
+    fn export_current_view_to(&mut self, dir: &std::path::Path) {
         let timestamp = chrono::Local::now().timestamp();
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.set_status(format!("Export failed for {}: {err}", dir.display()));
+            return;
+        }
         let mut written = Vec::new();
         for (filename, content) in
             export_documents(&self.snapshot, self.effective_range(), timestamp)
         {
-            match std::fs::write(&filename, content) {
-                Ok(()) => written.push(filename),
+            let path = dir.join(&filename);
+            match std::fs::write(&path, content) {
+                Ok(()) => written.push(path.display().to_string()),
                 Err(err) => {
-                    self.set_status(format!("Export failed for {filename}: {err}"));
+                    self.set_status(format!("Export failed for {}: {err}", path.display()));
                     return;
                 }
             }
@@ -1055,7 +1065,7 @@ impl App {
             buffer: self.capture_current_page_buffer()?,
             theme: self.theme.clone(),
             summary: self.current_page_summary(),
-            png_path: std::path::PathBuf::from(share_card_file_name(
+            png_path: default_export_dir().join(share_card_file_name(
                 self.effective_range(),
                 timestamp,
             )),
@@ -1155,6 +1165,33 @@ fn export_documents(
                 .unwrap_or_else(|_| "{}".to_string()),
         ),
     ]
+}
+
+fn default_export_dir() -> std::path::PathBuf {
+    default_export_dir_from(
+        dirs::download_dir(),
+        dirs::data_local_dir(),
+        dirs::cache_dir(),
+        std::env::temp_dir(),
+    )
+}
+
+fn default_export_dir_from(
+    download: Option<std::path::PathBuf>,
+    data_local: Option<std::path::PathBuf>,
+    cache: Option<std::path::PathBuf>,
+    temp: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if let Some(dir) = download {
+        return dir.join("oc-stats");
+    }
+    if let Some(dir) = data_local {
+        return dir.join("oc-stats").join("exports");
+    }
+    if let Some(dir) = cache {
+        return dir.join("oc-stats").join("exports");
+    }
+    temp.join("oc-stats").join("exports")
 }
 
 pub fn print_exit_art(theme_kind: ThemeKind) {
@@ -2535,6 +2572,82 @@ mod tests {
             documents[1].1,
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_export_dir_prefers_user_dirs_and_avoids_cwd() {
+        use std::path::PathBuf;
+
+        let temp = PathBuf::from("/tmp");
+        assert_eq!(
+            default_export_dir_from(
+                Some(PathBuf::from("/dl")),
+                Some(PathBuf::from("/local")),
+                Some(PathBuf::from("/cache")),
+                temp.clone(),
+            ),
+            PathBuf::from("/dl").join("oc-stats"),
+        );
+        assert_eq!(
+            default_export_dir_from(
+                None,
+                Some(PathBuf::from("/local")),
+                Some(PathBuf::from("/cache")),
+                temp.clone(),
+            ),
+            PathBuf::from("/local").join("oc-stats").join("exports"),
+        );
+        assert_eq!(
+            default_export_dir_from(None, None, Some(PathBuf::from("/cache")), temp.clone()),
+            PathBuf::from("/cache").join("oc-stats").join("exports"),
+        );
+        assert_eq!(
+            default_export_dir_from(None, None, None, temp.clone()),
+            temp.join("oc-stats").join("exports"),
+        );
+
+        let resolved = default_export_dir();
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert_ne!(resolved, std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn prepare_share_job_and_export_write_outside_cwd() {
+        let app_for_share = app_with(Page::Overview, TimeRange::All, vec![test_event()]);
+        let job = app_for_share.prepare_share_job().unwrap();
+        assert_eq!(
+            job.png_path.parent(),
+            Some(default_export_dir().as_path()),
+            "{:?}",
+            job.png_path
+        );
+        assert!(
+            job.png_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("oc-stats-all-") && name.ends_with(".png"))
+        );
+
+        let mut app_for_export = app_with(Page::Models, TimeRange::Last7Days, vec![test_event()]);
+        let temp_root = unique_temp_dir("app-export");
+        let nested = temp_root.join("oc-stats").join("exports");
+        app_for_export.export_current_view_to(&nested);
+
+        let status = app_for_export
+            .status_message
+            .as_ref()
+            .map(|status| status.text.as_str())
+            .unwrap_or_default();
+        assert!(status.starts_with("Exported "), "{status}");
+        let entries: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.iter().any(|name| name.ends_with(".csv")));
+        assert!(entries.iter().any(|name| name.ends_with(".json")));
+
+        std::fs::remove_dir_all(&temp_root).unwrap();
     }
 
     /// Writes the README screenshots from the machine's own database, with the same
