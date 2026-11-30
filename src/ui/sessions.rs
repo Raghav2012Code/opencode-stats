@@ -30,6 +30,7 @@ pub fn render_sessions(
             search,
             empty_note: project,
             extra_hint: None,
+            use_series_color: false,
         },
         theme,
         |frame, body, focus| render_session_table(frame, body, rows, focus, theme),
@@ -615,5 +616,32 @@ mod tests {
             sessions_text(Vec::new(), Some("demo"))
                 .contains("No session activity in this time range (demo).")
         );
+    }
+
+    #[test]
+    fn the_sessions_focus_line_uses_the_theme_accent_color() {
+        let theme = Theme::builtin_dark();
+        let rows = many_session_rows(2);
+        let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_sessions(frame, frame.area(), &rows, 0, None, None, &theme);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let focus_y = (0..buffer.area.height)
+            .find(|&y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                    .collect();
+                row.contains("/2")
+            })
+            .expect("focus line is drawn");
+        let dot_x = (0..buffer.area.width)
+            .find(|&x| buffer.cell((x, focus_y)).map(|c| c.symbol()) == Some("●"))
+            .expect("focus dot is drawn");
+        let dot_fg = buffer.cell((dot_x, focus_y)).unwrap().fg;
+        assert_eq!(dot_fg, theme.accent);
+        assert_ne!(dot_fg, theme.series_color(0));
     }
 }

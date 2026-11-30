@@ -252,6 +252,7 @@ pub fn render_models(
             search,
             empty_note: project,
             extra_hint: Some(chart_scope.hint_label()),
+            use_series_color: true,
         },
         theme,
         |frame, body, focus| {
@@ -328,6 +329,7 @@ pub(crate) struct PageContext<'a, R> {
     /// missing data. `None` renders the plain empty state, exactly as before.
     pub(crate) empty_note: Option<&'a str>,
     pub(crate) extra_hint: Option<&'a str>,
+    pub(crate) use_series_color: bool,
 }
 
 pub(crate) fn render_list_page<R, B, D>(
@@ -349,6 +351,7 @@ pub(crate) fn render_list_page<R, B, D>(
         search,
         empty_note,
         extra_hint,
+        use_series_color,
     } = page;
 
     let [body_area, spacer1, header_area, spacer2, detail_area, _] = Layout::default()
@@ -381,6 +384,11 @@ pub(crate) fn render_list_page<R, B, D>(
             theme,
         );
     } else if let Some(row) = effective_focus.and_then(|index| rows.get(index)) {
+        let focus_style = if use_series_color {
+            Style::default().fg(theme.series_color(focused_index))
+        } else {
+            theme.accent_style()
+        };
         frame.render_widget(
             Paragraph::new(focus_line(
                 row,
@@ -388,6 +396,7 @@ pub(crate) fn render_list_page<R, B, D>(
                 rows.len(),
                 header_area.width,
                 extra_hint,
+                focus_style,
                 theme,
             )),
             header_area,
@@ -413,6 +422,7 @@ fn focus_line(
     total_rows: usize,
     max_width: u16,
     extra_hint: Option<&str>,
+    focus_style: Style,
     theme: &Theme,
 ) -> Line<'static> {
     let total = total_rows.max(1);
@@ -445,7 +455,7 @@ fn focus_line(
     let mut spans = vec![
         Span::styled(
             format!("  ● {}", truncate_label(&row.display_name(), name_budget)),
-            Style::default().fg(theme.series_color(focused_index)),
+            focus_style,
         ),
         Span::styled(pct, theme.muted_style()),
         Span::styled(pos, theme.muted_style()),
@@ -530,6 +540,7 @@ pub fn render_providers(
             search,
             empty_note: project,
             extra_hint: Some(chart_scope.hint_label()),
+            use_series_color: true,
         },
         theme,
         |frame, body, focus| {
