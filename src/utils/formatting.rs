@@ -30,12 +30,7 @@ pub fn format_price_summary(value: &PriceSummary) -> String {
         };
     }
 
-    let amount = format_usd_precise(value.known);
-    if value.missing {
-        format!("{amount} + ?")
-    } else {
-        amount
-    }
+    format_usd_precise(value.known)
 }
 
 pub fn tokens_comparison_text(total_tokens: u64) -> String {
@@ -144,7 +139,21 @@ pub fn format_duration(total_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_duration;
+    use super::{format_duration, format_price_summary};
+    use crate::utils::pricing::PriceSummary;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn partial_pricing_shows_the_known_amount_alone() {
+        let mut partial = PriceSummary::default();
+        partial.add_known(Decimal::new(7744, 2));
+        partial.add_missing();
+        assert_eq!(format_price_summary(&partial), "$77.44");
+
+        let mut nothing = PriceSummary::default();
+        nothing.add_missing();
+        assert_eq!(format_price_summary(&nothing), "--");
+    }
 
     #[test]
     fn formats_durations_without_trailing_zero_units() {

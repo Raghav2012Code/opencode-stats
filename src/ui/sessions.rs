@@ -508,7 +508,7 @@ mod tests {
         // The right edge of a figure: where its text ends.
         let cost_edge = |line: &[String], cost: &str| column_of(line, cost) + cost.len();
 
-        let edge = cost_edge(partial_line, "$1.23 + ?");
+        let edge = cost_edge(partial_line, "$1.23");
         assert_eq!(cost_edge(large_line, "$1234567.89"), edge, "cost edge");
         assert_eq!(cost_edge(free_line, "$0.00"), edge, "cost edge");
 
