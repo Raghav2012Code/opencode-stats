@@ -7,6 +7,7 @@ use crate::utils::time::TimeRange;
 pub struct HeatmapCell {
     pub intensity: u8,
     pub is_future: bool,
+    pub is_padding: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -18,30 +19,35 @@ pub struct HeatmapData {
 /// How many levels the heatmap has: no usage, then four shades of activity.
 pub const HEAT_LEVELS: usize = 5;
 
-/// How far back the map reaches when the range is "all time".
-const ALL_TIME_DAYS: i64 = 364;
-
-/// Builds the contribution grid for the selected range: the window ends today and starts
-/// at the range's start date, padded out to whole weeks. A range of "all time" keeps the
-/// year-at-a-glance window it has always shown.
+/// Builds the contribution grid for the selected range, padded out to whole Monday–Sunday
+/// weeks. "All time" shows the current calendar year (`Jan 1` through `Dec 31` of
+/// `today`'s year) so month columns run cleanly from `Jan` to `Dec`.
 pub fn build_heatmap_data(
     events: &[&UsageEvent],
     range: TimeRange,
     today: NaiveDate,
 ) -> HeatmapData {
-    let end = today;
-    let start = range
-        .start_date(today)
-        .unwrap_or_else(|| today - Duration::days(ALL_TIME_DAYS));
-    let grid_start = start - Duration::days(start.weekday().num_days_from_monday() as i64);
-    let grid_end = end + Duration::days((6 - end.weekday().num_days_from_monday()) as i64);
+    let year = today.year();
+    let (window_start, window_end, is_calendar_year) = match range.start_date(today) {
+        Some(start) => (start, today, false),
+        None => (
+            NaiveDate::from_ymd_opt(year, 1, 1).expect("Jan 1 is always valid"),
+            NaiveDate::from_ymd_opt(year, 12, 31).expect("Dec 31 is always valid"),
+            true,
+        ),
+    };
+    let data_end = today;
+    let grid_start =
+        window_start - Duration::days(window_start.weekday().num_days_from_monday() as i64);
+    let grid_end =
+        window_end + Duration::days((6 - window_end.weekday().num_days_from_monday()) as i64);
 
     let mut totals = std::collections::BTreeMap::<NaiveDate, u64>::new();
     for event in events {
         let Some(date) = event.activity_date() else {
             continue;
         };
-        if date < start || date > end {
+        if date < window_start || date > data_end {
             continue;
         }
         let total = totals.entry(date).or_default();
@@ -52,30 +58,51 @@ pub fn build_heatmap_data(
     let mut date = grid_start;
     let mut weeks = Vec::new();
     let mut month_labels = Vec::new();
+    let mut last_labelled_ym: Option<(i32, u32)> = None;
     let mut week_index = 0usize;
     while date <= grid_end {
-        // The label sits over the first week that starts inside the new month: a week
-        // beginning on the 1st-7th runs out by the 13th at the latest, so all seven days
-        // belong to the label's month. Labelling the week of the 1st instead would plant
-        // the label over the previous month whenever a month opens on a Friday, Saturday
-        // or Sunday (Nov 2025 and Feb, Mar, May and Aug 2026 all do). Consecutive labels
-        // are Mondays 28 or 35 days apart, so they stay exactly four or five columns
-        // apart and can never collide.
-        if date.weekday() == Weekday::Mon && date.day() <= 7 {
-            month_labels.push((week_index, date.format("%b").to_string()));
-        }
-        let mut week = Vec::new();
+        let mut week = Vec::with_capacity(7);
+        let mut label_for_week: Option<(i32, u32, String)> = None;
         for _ in 0..7 {
+            let in_window = date >= window_start && date <= window_end;
+            let label_eligible = if is_calendar_year {
+                in_window
+            } else {
+                date <= data_end
+            };
+            if label_for_week.is_none() && label_eligible && date.day() == 1 {
+                label_for_week = Some((date.year(), date.month(), date.format("%b").to_string()));
+            }
             let tokens = totals.get(&date).copied().unwrap_or_default();
             let intensity = map_intensity(tokens, &thresholds);
+            let is_future = date > data_end;
+            // In calendar-year mode only out-of-year padding days are blank; in-year future
+            // days stay visible as empty dots so the full Jan–Dec grid keeps its shape.
+            let is_padding = if is_calendar_year {
+                !in_window
+            } else {
+                is_future
+            };
             week.push(HeatmapCell {
                 intensity,
-                is_future: date > end,
+                is_future,
+                is_padding,
             });
             date += Duration::days(1);
         }
+        if let Some((y, m, label)) = label_for_week {
+            month_labels.push((week_index, label));
+            last_labelled_ym = Some((y, m));
+        }
         weeks.push(week);
         week_index += 1;
+    }
+
+    if !is_calendar_year
+        && let Some(last_week_index) = weeks.len().checked_sub(1)
+        && last_labelled_ym != Some((data_end.year(), data_end.month()))
+    {
+        month_labels.push((last_week_index, data_end.format("%b").to_string()));
     }
 
     HeatmapData {
@@ -207,15 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn month_labels_sit_over_weeks_entirely_in_that_month() {
-        // The 1sts of Nov 2025 and Feb, Mar, May and Aug 2026 fall on Fri/Sat/Sun, so
-        // labelling the week of the 1st would plant five labels over columns dominated
-        // by the previous month. Each label must sit over a week holding all seven of
-        // its days in the named month.
+    fn month_labels_sit_over_weeks_containing_each_months_first() {
+        // Every month label in a calendar year sits over the week containing that
+        // month's 1st, so every day of the month falls on or after its own label and
+        // Jan always opens column 0.
         let today = NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
         let data = build_heatmap_data(&[], TimeRange::All, today);
 
-        assert!(!data.month_labels.is_empty());
+        assert_eq!(data.month_labels.len(), 12);
+        assert_eq!(data.month_labels[0], (0, "Jan".to_string()));
         let mut previous = 0usize;
         let mut first = true;
         for (week, _) in &data.month_labels {
@@ -232,19 +259,18 @@ mod tests {
         }
 
         let grid_start = {
-            let start = today - Duration::days(364);
-            start - Duration::days(start.weekday().num_days_from_monday() as i64)
+            let jan_1 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+            jan_1 - Duration::days(jan_1.weekday().num_days_from_monday() as i64)
         };
         for (week, label) in &data.month_labels {
             let monday = grid_start + Duration::days(*week as i64 * 7);
-            let days_in_month = (0..7)
-                .filter(|offset| {
-                    (monday + Duration::days(*offset)).format("%b").to_string() == *label
-                })
-                .count();
-            assert_eq!(
-                days_in_month, 7,
-                "{label} at week {week} is not over its own month"
+            let has_first = (0..7).any(|offset| {
+                let day = monday + Duration::days(offset);
+                day.year() == 2026 && day.day() == 1 && day.format("%b").to_string() == *label
+            });
+            assert!(
+                has_first,
+                "{label} at week {week} must contain the 1st of {label} 2026"
             );
         }
     }
@@ -254,20 +280,100 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
         let data = build_heatmap_data(&[], TimeRange::All, today);
 
-        let mut month = (2025, 11);
-        for (_, label) in &data.month_labels {
-            let expected = NaiveDate::from_ymd_opt(month.0, month.1, 1)
+        for (index, (_, label)) in data.month_labels.iter().enumerate() {
+            let expected = NaiveDate::from_ymd_opt(2026, index as u32 + 1, 1)
                 .unwrap()
                 .format("%b")
                 .to_string();
-            assert_eq!(label, &expected, "labels must run Nov, Dec, Jan, ...");
-            month = if month.1 == 12 {
-                (month.0 + 1, 1)
-            } else {
-                (month.0, month.1 + 1)
-            };
+            assert_eq!(label, &expected, "labels must run Jan..Dec");
         }
         assert_eq!(data.month_labels.len(), 12);
+    }
+
+    #[test]
+    fn calendar_year_labels_december_over_the_first_week_with_december_days() {
+        // On 2026-12-01..2026-12-06, Dec 1 (Tue) falls in week 48 (Nov 30..Dec 6).
+        // Dec must sit at week 48, never leaving shaded December days unlabelled.
+        for day in [1u32, 4, 6] {
+            let today = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+            let event_time = today
+                .and_hms_opt(10, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .single()
+                .unwrap();
+            let mut event = event_days_ago(0, 5_000);
+            event.created_at = Some(event_time);
+            event.session_started_at = Some(event_time);
+
+            let data = build_heatmap_data(&[&event], TimeRange::All, today);
+
+            assert_eq!(data.weeks.len(), 53);
+            assert_eq!(data.month_labels.first(), Some(&(0, "Jan".to_string())));
+            assert_eq!(data.month_labels.last(), Some(&(48, "Dec".to_string())));
+            assert_eq!(data.weeks[48][day as usize].intensity, 1);
+            assert!(!data.weeks[48][day as usize].is_future);
+            assert!(!data.weeks[48][day as usize].is_padding);
+
+            // Out-of-year padding: Mon-Wed of week 0 (Dec 29-31, 2025) and Fri-Sun of
+            // week 52 (Jan 1-3, 2027) are blank padding; Dec 2-31 remain in-year cells.
+            assert!(data.weeks[0][0].is_padding);
+            assert!(data.weeks[0][2].is_padding);
+            assert!(!data.weeks[0][3].is_padding);
+            assert!(!data.weeks[52][3].is_padding);
+            assert!(data.weeks[52][4].is_padding);
+            if day < 6 {
+                assert!(data.weeks[48][6].is_future);
+                assert!(!data.weeks[48][6].is_padding);
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_year_excludes_prior_year_usage_and_handles_leap_years() {
+        let prior_year = NaiveDate::from_ymd_opt(2025, 12, 20)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap();
+        let mut old_event = event_days_ago(0, 10_000);
+        old_event.created_at = Some(prior_year);
+        old_event.session_started_at = Some(prior_year);
+
+        let data_2026 = build_heatmap_data(
+            &[&old_event],
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+        );
+        assert_eq!(level_counts(&data_2026)[1..], [0, 0, 0, 0]);
+        assert_eq!(data_2026.month_labels.len(), 12);
+
+        // Leap year starting Monday (2024: 53 weeks) and Sunday (2040: 54 weeks).
+        let data_2024 = build_heatmap_data(
+            &[],
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2024, 6, 1).unwrap(),
+        );
+        assert_eq!(data_2024.weeks.len(), 53);
+        assert_eq!(data_2024.month_labels.len(), 12);
+
+        let data_2040 = build_heatmap_data(
+            &[],
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2040, 6, 1).unwrap(),
+        );
+        assert_eq!(data_2040.weeks.len(), 54);
+        assert_eq!(data_2040.month_labels.len(), 12);
+        assert_eq!(
+            data_2040.month_labels.first(),
+            Some(&(0, "Jan".to_string()))
+        );
+        assert_eq!(
+            data_2040.month_labels.last(),
+            Some(&(48, "Dec".to_string()))
+        );
     }
 
     #[test]
@@ -415,5 +521,9 @@ mod tests {
         let data = build_heatmap_data(&[], TimeRange::Last7Days, today());
 
         assert_eq!(level_counts(&data), [14, 0, 0, 0, 0]);
+        assert_eq!(
+            data.month_labels.last().map(|(_, l)| l.as_str()),
+            Some("Oct")
+        );
     }
 }
