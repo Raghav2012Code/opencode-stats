@@ -123,18 +123,6 @@ sudo apt remove oc-stats
 
 Use the `arm64` file on ARM machines. `sudo dpkg -i` works as a fallback. The package installs the binary to `/usr/bin/oc-stats` and its documentation to `/usr/share/doc/oc-stats`; it declares only the C library as a dependency.
 
-### macOS
-
-Homebrew (recommended):
-
-```bash
-brew install Raghav2012Code/tap/oc-stats
-```
-
-Or download `oc-stats-v<version>-macos-universal.tar.gz` from the release, extract it, and put `oc-stats` on your PATH. The universal binary runs natively on Apple Silicon and Intel and requires macOS 11 or newer.
-
-The binary is not notarized. Homebrew and `curl` downloads run normally; a browser download is quarantined, so prefer `brew` or `curl`, or clear the flag with `xattr -d com.apple.quarantine /path/to/oc-stats`.
-
 ### Install upstream from crates.io
 
 ```bash
@@ -143,7 +131,7 @@ cargo install opencode-stats
 
 ### Download pre-built binaries from GitHub Releases
 
-Pre-built Windows binaries, Linux `.deb` packages and a macOS universal tarball are published with each release on this repository's
+Pre-built Windows binaries and Linux `.deb` packages are published with each release on this repository's
 [releases page](https://github.com/Raghav2012Code/opencode-stats/releases).
 Download the archive, extract it, and run `oc-stats` directly.
 
