@@ -38,7 +38,7 @@ impl Widget for HeatmapWidget<'_> {
             let mut spans = vec![Span::styled(name, self.theme.muted_style())];
             for week in self.data.weeks.iter().skip(skip) {
                 let cell = &week[row_index];
-                let (symbol, style) = if cell.is_future {
+                let (symbol, style) = if cell.is_padding {
                     (' ', Style::default())
                 } else {
                     let level = (cell.intensity as usize).min(HEAT_LEVELS - 1);
@@ -133,6 +133,7 @@ mod tests {
                     .map(|_| HeatmapCell {
                         intensity: level,
                         is_future: false,
+                        is_padding: false,
                     })
                     .collect()
             })
@@ -215,6 +216,7 @@ mod tests {
                     .map(|_| HeatmapCell {
                         intensity: 1,
                         is_future: false,
+                        is_padding: false,
                     })
                     .collect()
             })
@@ -291,6 +293,7 @@ mod tests {
                     .map(|_| HeatmapCell {
                         intensity: 0,
                         is_future: false,
+                        is_padding: false,
                     })
                     .collect()
             })
@@ -365,6 +368,7 @@ mod tests {
                 .map(|_| HeatmapCell {
                     intensity: 0,
                     is_future: false,
+                    is_padding: false,
                 })
                 .collect::<Vec<_>>()
         };
@@ -501,5 +505,96 @@ mod tests {
         let mut expected = "Mon ".to_string();
         expected.extend(super::LEVEL_GLYPHS.iter());
         assert_eq!(row, expected, "one cell per week, no wrap: {row:?}");
+    }
+
+    #[test]
+    fn calendar_year_header_shows_jan_through_dec_at_grid_and_card_widths() {
+        use crate::analytics::heatmap_data::build_heatmap_data;
+        use crate::utils::time::TimeRange;
+        use chrono::NaiveDate;
+
+        let theme = Theme::builtin_dark();
+        let data = build_heatmap_data(
+            &[],
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        );
+
+        for width in [57u16, 68] {
+            let row = header_row(&data, &theme, width);
+            for month in [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ] {
+                assert_eq!(
+                    row.matches(month).count(),
+                    1,
+                    "expected {month} once at width {width}: {row:?}"
+                );
+            }
+            assert!(row.starts_with("    Jan"), "Jan starts at col 0: {row:?}");
+            assert!(row.ends_with("Dec"), "Dec ends the header: {row:?}");
+        }
+    }
+
+    #[test]
+    fn padding_cells_render_blank_while_in_year_future_cells_render_dots() {
+        let theme = Theme::builtin_dark();
+        let data = HeatmapData {
+            weeks: vec![vec![
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: false,
+                    is_padding: true,
+                },
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: true,
+                    is_padding: false,
+                },
+                HeatmapCell {
+                    intensity: 4,
+                    is_future: false,
+                    is_padding: false,
+                },
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: false,
+                    is_padding: false,
+                },
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: false,
+                    is_padding: false,
+                },
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: false,
+                    is_padding: false,
+                },
+                HeatmapCell {
+                    intensity: 0,
+                    is_future: false,
+                    is_padding: false,
+                },
+            ]],
+            month_labels: vec![(0, "Jan".to_string())],
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(10, 9)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    HeatmapWidget {
+                        data: &data,
+                        theme: &theme,
+                    },
+                    Rect::new(0, 0, 10, 9),
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((4, 1)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((4, 2)).unwrap().symbol(), "·");
+        assert_eq!(buffer.cell((4, 3)).unwrap().symbol(), "█");
     }
 }

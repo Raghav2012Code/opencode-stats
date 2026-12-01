@@ -362,10 +362,12 @@ mod tests {
                     HeatmapCell {
                         intensity: 0,
                         is_future: false,
+                        is_padding: false,
                     },
                     HeatmapCell {
                         intensity: 3,
                         is_future: true,
+                        is_padding: true,
                     },
                 ]],
                 month_labels: vec![(0, "Oct".to_string())],
