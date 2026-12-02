@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -17,13 +18,24 @@ pub struct PiLoad {
     pub sessions: Vec<SessionRecord>,
     /// Files that looked like sessions but had no usable header; reported, not fatal.
     pub skipped_files: usize,
+    /// Directories that could not be listed; their sessions are silently absent
+    /// otherwise, so the loss is reported too.
+    pub unreadable_dirs: usize,
+}
+
+/// What one walk of the Pi sessions tree found.
+struct SessionWalk {
+    files: Vec<PathBuf>,
+    unreadable_dirs: usize,
 }
 
 /// Pi stores one JSONL file per session under the user's home directory. The directory
-/// is a source only when it holds at least one session file.
+/// is a source when it holds at least one session file, or when part of it cannot be
+/// read: an unreadable store still needs its notice, not silence.
 pub fn discover() -> Option<PathBuf> {
     let dir = dirs::home_dir()?.join(".pi").join("agent").join("sessions");
-    (!session_files(&dir).is_empty()).then_some(dir)
+    let walk = session_files(&dir);
+    (!walk.files.is_empty() || walk.unreadable_dirs > 0).then_some(dir)
 }
 
 pub fn load(dir: &Path) -> PiLoad {
@@ -31,9 +43,12 @@ pub fn load(dir: &Path) -> PiLoad {
         events: Vec::new(),
         sessions: Vec::new(),
         skipped_files: 0,
+        unreadable_dirs: 0,
     };
 
-    for path in session_files(dir) {
+    let walk = session_files(dir);
+    load.unreadable_dirs = walk.unreadable_dirs;
+    for path in walk.files {
         match load_file(&path) {
             Some((events, session)) => {
                 load.events.extend(events);
@@ -48,15 +63,44 @@ pub fn load(dir: &Path) -> PiLoad {
     load
 }
 
-fn session_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+/// Every real directory is walked at most once (symlinks and junctions resolve through
+/// canonicalize, so cycles terminate) and every real session file is loaded once.
+fn session_files(dir: &Path) -> SessionWalk {
+    let mut walk = SessionWalk {
+        files: Vec::new(),
+        unreadable_dirs: 0,
+    };
+
+    // A missing top-level directory is simply no Pi store; any other failure is a loss.
+    if let Err(err) = std::fs::read_dir(dir) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return walk;
+        }
+        walk.unreadable_dirs += 1;
+        return walk;
+    }
+
     let mut stack = vec![dir.to_path_buf()];
+    let mut visited_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
 
     while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
+        let Ok(real_dir) = std::fs::canonicalize(&current) else {
+            walk.unreadable_dirs += 1;
             continue;
         };
-        for entry in entries.flatten() {
+        if !visited_dirs.insert(real_dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            walk.unreadable_dirs += 1;
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                walk.unreadable_dirs += 1;
+                continue;
+            };
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
@@ -64,13 +108,46 @@ fn session_files(dir: &Path) -> Vec<PathBuf> {
                 .extension()
                 .is_some_and(|extension| extension == "jsonl")
             {
-                files.push(path);
+                match std::fs::canonicalize(&path) {
+                    // The same file reachable through two links loads once.
+                    Ok(real_file) => {
+                        if seen_files.insert(real_file) {
+                            walk.files.push(path);
+                        }
+                    }
+                    // Unreadable path: keep it; opening it later reports the skip.
+                    Err(_) => walk.files.push(path),
+                }
             }
         }
     }
 
-    files.sort();
-    files
+    walk.files.sort();
+    walk
+}
+
+/// One notice covering both kinds of loss; `None` when nothing was skipped.
+pub fn notice(skipped_files: usize, unreadable_dirs: usize) -> Option<String> {
+    let mut clauses = Vec::new();
+    if skipped_files > 0 {
+        let noun = if skipped_files == 1 { "file" } else { "files" };
+        clauses.push(format!(
+            "Skipped {} unreadable Pi session {noun}",
+            skipped_files
+        ));
+    }
+    if unreadable_dirs > 0 {
+        let noun = if unreadable_dirs == 1 {
+            "directory"
+        } else {
+            "directories"
+        };
+        clauses.push(format!(
+            "Skipped {} unreadable Pi session {noun}",
+            unreadable_dirs
+        ));
+    }
+    (!clauses.is_empty()).then(|| clauses.join("; "))
 }
 
 #[derive(Deserialize)]
@@ -264,8 +341,12 @@ fn decimal_cost(recorded: f64) -> Option<Decimal> {
 
 #[cfg(test)]
 mod tests {
-    use super::decimal_cost;
+    use super::{decimal_cost, load, notice};
+    use crate::test_support::unique_temp_path;
     use rust_decimal::Decimal;
+
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     #[test]
     fn cost_trusts_the_recorded_value_including_zero() {
@@ -273,5 +354,124 @@ mod tests {
         assert_eq!(decimal_cost(0.0), Some(Decimal::ZERO));
         assert_eq!(decimal_cost(f64::NAN), None);
         assert_eq!(decimal_cost(-1.0), None);
+    }
+
+    /// One session header plus one assistant call with usage, the smallest loadable file.
+    #[cfg(unix)]
+    fn write_session(dir: &std::path::Path, id: &str) -> PathBuf {
+        let path = dir.join(format!("{id}.jsonl"));
+        let session = format!(
+            r#"{{"type":"session","version":3,"id":"{id}","timestamp":"2026-10-01T08:00:00.000Z"}}"#
+        );
+        let message = r#"{"type":"message","timestamp":"2026-10-01T08:00:05.000Z","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":50,"output":5,"cost":{"total":0.1}}}}"#;
+        std::fs::write(&path, format!("{session}\n{message}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn notice_wording_distinguishes_files_and_directories() {
+        assert_eq!(
+            notice(1, 0).as_deref(),
+            Some("Skipped 1 unreadable Pi session file")
+        );
+        assert_eq!(
+            notice(3, 0).as_deref(),
+            Some("Skipped 3 unreadable Pi session files")
+        );
+        assert_eq!(
+            notice(0, 1).as_deref(),
+            Some("Skipped 1 unreadable Pi session directory")
+        );
+        assert_eq!(
+            notice(0, 2).as_deref(),
+            Some("Skipped 2 unreadable Pi session directories")
+        );
+        assert_eq!(
+            notice(2, 1).as_deref(),
+            Some(
+                "Skipped 2 unreadable Pi session files; \
+                 Skipped 1 unreadable Pi session directory"
+            )
+        );
+        assert_eq!(notice(0, 0), None);
+    }
+
+    #[test]
+    fn missing_store_is_no_source_and_no_notice() {
+        let absent = unique_temp_path("pi-absent", "");
+        let load = load(&absent);
+
+        assert!(load.events.is_empty());
+        assert!(load.sessions.is_empty());
+        assert_eq!(load.unreadable_dirs, 0);
+        assert_eq!(notice(0, 0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cycle_terminates_and_counts_each_session_once() {
+        use crate::test_support::unique_temp_dir;
+        use std::os::unix::fs::symlink;
+
+        let store = unique_temp_dir("pi-cycle");
+        let nested = store.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_session(&nested, "uuid-cycle");
+        // A link back at the store root would revisit it forever without the guard.
+        symlink(&store, nested.join("loop")).unwrap();
+
+        let load = load(&store);
+
+        assert_eq!(load.events.len(), 1);
+        assert_eq!(load.sessions.len(), 1);
+        assert_eq!(load.unreadable_dirs, 0);
+
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_nested_directory_is_reported_not_fatal() {
+        use crate::test_support::unique_temp_dir;
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = unique_temp_dir("pi-locked");
+        let locked = store.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let open = store.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        write_session(&open, "uuid-open");
+
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&locked, perms).unwrap();
+
+        // As root a 000 directory still reads, so the premise does not hold: skip.
+        if std::fs::read_dir(&locked).is_ok() {
+            restore_permissions(&locked);
+            return;
+        }
+
+        let load = load(&store);
+
+        assert_eq!(load.events.len(), 1, "the readable sibling still loads");
+        assert_eq!(load.sessions.len(), 1);
+        assert_eq!(load.unreadable_dirs, 1);
+        assert_eq!(
+            notice(0, load.unreadable_dirs).as_deref(),
+            Some("Skipped 1 unreadable Pi session directory")
+        );
+
+        restore_permissions(&locked);
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    #[cfg(unix)]
+    fn restore_permissions(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
     }
 }
