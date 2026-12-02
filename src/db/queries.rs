@@ -68,22 +68,12 @@ fn merge_hermes(data: &mut AppData, path: &Path) {
     }
 }
 
-/// Pi tolerates individual files; only the count of unreadable ones is reported.
+/// Pi tolerates unreadable files and directories; only their counts are reported.
 fn merge_pi(data: &mut AppData, dir: &Path) {
     let load = pi::load(dir);
     data.events.extend(load.events);
     data.session_records.extend(load.sessions);
-    if load.skipped_files > 0 {
-        let noun = if load.skipped_files == 1 {
-            "file"
-        } else {
-            "files"
-        };
-        data.import_stats.pi_notice = Some(format!(
-            "Skipped {} unreadable Pi session {noun}",
-            load.skipped_files
-        ));
-    }
+    data.import_stats.pi_notice = pi::notice(load.skipped_files, load.unreadable_dirs);
 }
 
 pub fn load_from_sqlite(db_path: &Path) -> Result<AppData> {

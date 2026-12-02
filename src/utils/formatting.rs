@@ -16,6 +16,9 @@ pub fn format_usd_precise(value: Decimal) -> String {
         format!("${:.2}", value.round_dp(2))
     } else if value == Decimal::ZERO {
         "$0.00".to_string()
+    } else if value.round_dp(4) == Decimal::ZERO {
+        // A real nonzero cost below the display floor must not read as free.
+        "<$0.0001".to_string()
     } else {
         format!("${:.4}", value.round_dp(4))
     }
@@ -139,9 +142,18 @@ pub fn format_duration(total_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_duration, format_price_summary};
+    use super::{format_duration, format_price_summary, format_usd_precise};
     use crate::utils::pricing::PriceSummary;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn tiny_nonzero_costs_never_render_as_zero() {
+        assert_eq!(format_usd_precise(Decimal::ZERO), "$0.00");
+        assert_eq!(format_usd_precise(Decimal::new(3, 5)), "<$0.0001");
+        assert_eq!(format_usd_precise(Decimal::new(1, 4)), "$0.0001");
+        assert_eq!(format_usd_precise(Decimal::new(5, 1)), "$0.5000");
+        assert_eq!(format_usd_precise(Decimal::ONE), "$1.00");
+    }
 
     #[test]
     fn partial_pricing_shows_the_known_amount_alone() {
