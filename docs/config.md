@@ -2,7 +2,7 @@
 
 `oc-stats` reads user configuration from `config.toml` in its config directory:
 `%APPDATA%\oc-stats\config.toml` on Windows, `~/.config/oc-stats/config.toml` on
-Linux and macOS.
+Linux, and `~/Library/Application Support/oc-stats/config.toml` on macOS.
 
 The file is optional. If it does not exist, `oc-stats` does not create it
 automatically and falls back to the built-in defaults. Every section is
@@ -179,4 +179,5 @@ oc-stats --theme light
 
 - Themes: `themes/*.toml` beside `config.toml`
 - Pricing cache: `%LOCALAPPDATA%\oc-stats\models.json` on Windows,
-  `~/.cache/oc-stats/models.json` on Linux and macOS
+  `~/.cache/oc-stats/models.json` on Linux,
+  `~/Library/Caches/oc-stats/models.json` on macOS

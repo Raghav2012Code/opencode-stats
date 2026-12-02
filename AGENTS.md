@@ -24,7 +24,7 @@ Data flow: `db::queries::load_app_data` → `analytics::build_snapshot` → `ui:
 
 ### Pricing
 
-- Cache: `dirs::cache_dir()/oc-stats/models.json` — `%LOCALAPPDATA%\oc-stats\models.json` on Windows, `~/.cache/oc-stats/models.json` on Linux and macOS (TTL: 1 hour)
+- Cache: `dirs::cache_dir()/oc-stats/models.json` — `%LOCALAPPDATA%\oc-stats\models.json` on Windows, `~/.cache/oc-stats/models.json` on Linux, `~/Library/Caches/oc-stats/models.json` on macOS (TTL: 1 hour)
 - Remote: `https://models.dev/api.json`
 - OpenCode config overrides take priority
 - Fallback: `cacheWrite = input`, `cacheRead = input * 0.1`

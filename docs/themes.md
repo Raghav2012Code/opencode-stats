@@ -6,7 +6,7 @@ Theme files are optional. If you do not create any, `oc-stats` keeps using the b
 
 ## Theme Sources
 
-User themes are loaded from `themes/*.toml` in the config directory: `~/.config/oc-stats/themes/` on Linux and macOS, `%APPDATA%\oc-stats\themes\` on Windows.
+User themes are loaded from `themes/*.toml` in the config directory: `~/.config/oc-stats/themes/` on Linux, `~/Library/Application Support/oc-stats/themes/` on macOS, `%APPDATA%\oc-stats\themes\` on Windows.
 
 Load order:
 
@@ -19,7 +19,7 @@ A file in `themes/` overrides a built-in with the same name, and the theme's nam
 
 Use a single file per theme:
 
-`~/.config/oc-stats/themes/paper.toml`
+`themes/paper.toml`
 
 ```toml
 type = "light"
@@ -118,7 +118,7 @@ Unknown fields are rejected, so old or unused theme keys should be removed inste
 
 ## Connecting Themes To `config.toml`
 
-After defining custom themes, select them in `~/.config/oc-stats/config.toml`:
+After defining custom themes, select them in `config.toml`:
 
 ```toml
 [theme]
