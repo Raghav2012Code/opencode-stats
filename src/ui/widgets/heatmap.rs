@@ -23,20 +23,33 @@ impl Widget for HeatmapWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let mut lines = Vec::new();
 
-        // When the area is narrower than the year, the oldest weeks go, not the newest: the
-        // most recent days are the ones a glance is for.
+        // A narrow panel keeps the week containing today and fills the window backwards with
+        // recent past; only leftover columns go to future weeks. In the rolling ranges today
+        // is the last week, so this leaves their window unchanged.
         let shown_weeks = (area.width as usize).saturating_sub(ROW_LABEL_WIDTH);
-        let skip = self.data.weeks.len().saturating_sub(shown_weeks);
+        let today_week = self
+            .data
+            .weeks
+            .iter()
+            .rposition(|week| week.iter().any(|cell| !cell.is_future));
+        let skip = if shown_weeks >= self.data.weeks.len() {
+            0
+        } else {
+            match today_week {
+                Some(today_week) => (today_week + 1).saturating_sub(shown_weeks),
+                None => self.data.weeks.len().saturating_sub(shown_weeks),
+            }
+        };
 
         lines.push(Line::styled(
-            build_month_header(self.data, area.width as usize, skip),
+            build_month_header(self.data, area.width as usize, skip, skip + shown_weeks),
             self.theme.muted_style(),
         ));
 
         for (row_index, weekday) in weekday_labels().iter().enumerate() {
             let name = weekday_label(row_index, weekday);
             let mut spans = vec![Span::styled(name, self.theme.muted_style())];
-            for week in self.data.weeks.iter().skip(skip) {
+            for week in self.data.weeks.iter().skip(skip).take(shown_weeks) {
                 let cell = &week[row_index];
                 let (symbol, style) = if cell.is_padding {
                     (' ', Style::default())
@@ -72,16 +85,20 @@ pub fn heatmap_legend_line(theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The month names over the drawn weeks. `skip` leading weeks are not drawn, and the
-/// labels that belong to them are not either. The layout runs from the newest month
-/// backwards: the right edge is what a glance wants, so when the panel is too narrow
-/// the newest label keeps its place and the ones before it slide left, never cut.
-fn build_month_header(data: &HeatmapData, max_width: usize, skip: usize) -> String {
+/// The month names over the drawn weeks. Only weeks in `skip..end` are drawn, so labels
+/// belonging to weeks outside that window are dropped too. The layout runs from the
+/// newest drawn month backwards: the right edge is what a glance wants, so when the panel
+/// is too narrow the newest label keeps its place and the ones before it slide left,
+/// never cut.
+fn build_month_header(data: &HeatmapData, max_width: usize, skip: usize, end: usize) -> String {
     let mut header = vec![' '; max_width];
     let mut placed = Vec::new();
     let mut limit = max_width;
 
     for (week_index, label) in data.month_labels.iter().rev() {
+        if *week_index >= end {
+            continue;
+        }
         let Some(drawn_index) = week_index.checked_sub(skip) else {
             continue;
         };
@@ -118,7 +135,10 @@ fn weekday_label(row_index: usize, weekday: &chrono::Weekday) -> String {
 mod tests {
     use super::{HeatmapWidget, ROW_LABEL_WIDTH};
     use crate::analytics::heatmap_data::{HEAT_LEVELS, HeatmapCell, HeatmapData};
+    use crate::db::models::{TokenUsage, UsageEvent};
     use crate::ui::theme::Theme;
+    use crate::utils::time::TimeRange;
+    use chrono::{Datelike, Local, NaiveDate};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -207,6 +227,68 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    fn event_on(date: NaiveDate, tokens: u64) -> UsageEvent {
+        let created_at = date
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap();
+
+        UsageEvent {
+            session_id: "ses_1".to_string(),
+            parent_session_id: None,
+            session_title: None,
+            session_started_at: Some(created_at),
+            session_archived_at: None,
+            project_name: None,
+            project_path: None,
+            provider_id: None,
+            model_id: "gpt-5".to_string(),
+            agent: None,
+            finish_reason: None,
+            tokens: TokenUsage {
+                input: tokens,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            created_at: Some(created_at),
+            completed_at: Some(created_at),
+            stored_cost_usd: None,
+        }
+    }
+
+    /// The rendered rows, header first, then one row per weekday.
+    fn rendered_rows(data: &HeatmapData, width: u16) -> Vec<String> {
+        let theme = Theme::builtin_dark();
+        let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    HeatmapWidget {
+                        data,
+                        theme: &theme,
+                    },
+                    Rect::new(0, 0, width, 10),
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| {
+                        buffer
+                            .cell((x, y))
+                            .map(|cell| cell.symbol().to_string())
+                            .unwrap_or_default()
+                    })
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     fn full_year_labels() -> HeatmapData {
@@ -406,6 +488,99 @@ mod tests {
             monday.ends_with('█'),
             "the newest week is cut off: {monday:?}"
         );
+    }
+
+    #[test]
+    fn a_narrow_all_time_heatmap_keeps_todays_week_in_march() {
+        use crate::analytics::heatmap_data::build_heatmap_data;
+
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let events = [event_on(today, 10_000)];
+        let data = build_heatmap_data(&events.iter().collect::<Vec<_>>(), TimeRange::All, today);
+
+        // 10 March sits in week 10, well before the old window's right anchor. Nothing is
+        // skipped at 36 shown weeks, so today's activity must still be drawn.
+        let today_week = data
+            .weeks
+            .iter()
+            .rposition(|week| week.iter().any(|cell| !cell.is_future))
+            .unwrap();
+        assert_eq!(today_week, 10);
+        let column = ROW_LABEL_WIDTH + today_week;
+        let rows = rendered_rows(&data, 40);
+        let tuesday = &rows[today.weekday().num_days_from_monday() as usize + 1];
+        let glyph = tuesday.chars().nth(column).unwrap();
+        assert!(
+            glyph != ' ' && glyph != '·',
+            "today's activity is missing from the narrow grid: {tuesday:?}"
+        );
+        // The columns left over after today are empty future dots, never later activity.
+        assert!(
+            tuesday.chars().skip(column + 1).all(|ch| ch == '·'),
+            "a week after today shows activity: {tuesday:?}"
+        );
+
+        let header = &rows[0];
+        assert!(
+            header.starts_with("    Jan"),
+            "January was dropped: {header:?}"
+        );
+        assert!(
+            header.contains("Mar"),
+            "today's month is missing: {header:?}"
+        );
+        let end = 36; // 40 - ROW_LABEL_WIDTH, with nothing skipped.
+        for (week, label) in &data.month_labels {
+            if *week >= end {
+                assert!(
+                    !header.contains(label.as_str()),
+                    "{label} lies outside the drawn weeks: {header:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_all_time_heatmap_ends_at_todays_week_in_december() {
+        use crate::analytics::heatmap_data::build_heatmap_data;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let events = [event_on(today, 10_000)];
+        let data = build_heatmap_data(&events.iter().collect::<Vec<_>>(), TimeRange::All, today);
+
+        let today_week = data
+            .weeks
+            .iter()
+            .rposition(|week| week.iter().any(|cell| !cell.is_future))
+            .unwrap();
+        assert_eq!(today_week, 48);
+        let skip = (today_week + 1).saturating_sub(36);
+        let column = ROW_LABEL_WIDTH + (today_week - skip);
+        let rows = rendered_rows(&data, 40);
+        let tuesday = &rows[today.weekday().num_days_from_monday() as usize + 1];
+        // The window ends at today's week, so today is the rightmost non-blank cell.
+        assert_eq!(
+            column + 1,
+            tuesday.chars().count(),
+            "today's week is not at the right edge: {tuesday:?}"
+        );
+        let glyph = tuesday.chars().nth(column).unwrap();
+        assert!(
+            glyph != ' ' && glyph != '·',
+            "today's activity is missing from the narrow grid: {tuesday:?}"
+        );
+
+        let header = &rows[0];
+        assert!(
+            header.contains("Dec"),
+            "today's month is missing: {header:?}"
+        );
+        for month in ["Jan", "Feb", "Mar"] {
+            assert!(
+                !header.contains(month),
+                "{month} is outside the window: {header:?}"
+            );
+        }
     }
 
     #[test]
