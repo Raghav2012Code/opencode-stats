@@ -13,7 +13,7 @@ A terminal dashboard for OpenCode usage statistics.
 
 <img src="images/overview.png" alt="screenshot" style="zoom:50%;" />
 
-`oc-stats` reads your local OpenCode SQLite database (and, when present, Hermes' usage store) and displays token usage, cost estimates, model and provider distributions, and a 365-day activity heatmap directly in your terminal. Inspired by Claude Code's `/stats` command, this is an independent implementation focused on local execution, export, and shareability.
+`oc-stats` reads your local OpenCode SQLite database (and, when present, Hermes' usage store) and displays token usage, cost estimates, model and provider distributions, and a current-calendar-year activity heatmap directly in your terminal. Inspired by Claude Code's `/stats` command, this is an independent implementation focused on local execution, export, and shareability.
 
 > If you're already using OpenCode and want a quick view of your usage, costs, and activity trends, this tool is ready to go.
 >
@@ -46,7 +46,6 @@ This repository is **my personal fork** of [Cateds/opencode-stats](https://githu
 - A `Sessions` page ranked by cost, beside `Models` and `Providers`.
 - Live reload of the database without restarting.
 - `Overview` is the whole picture: always all time and without a range selector. The range applies to `Models`, `Providers` and `Sessions`, and is remembered while you move between pages. `Today` is offered on `Sessions`; on `Models` and `Providers` it opens as the last 7 days.
-- A spending cap on the `Overview`: what the last 30 days cost, the cap, and what is left.
 - Activity streaks: the current run of days and the longest one, on the `Overview` and on every session.
 - The sessions list scrolls with the focus and stays inside its own area.
 - Copy the current view as a share card with `Ctrl+S` or `s`: the image goes to the clipboard, the card is also written as a PNG beside your exports, transient clipboard failures are retried, and the footer names exactly what landed.
@@ -76,7 +75,7 @@ Every change has tests, and the reported figures are cross-checked against indep
 - Displays total tokens, costs, session count, message count, prompt count, and other overview metrics
 - View usage breakdown by model and provider
 - Supports time ranges on the `Models`, `Providers` and `Sessions` pages: all time, last 7 days and last 30 days everywhere, plus today on `Sessions`; `Overview` always shows all time
-- Built-in 365-day activity heatmap for observing long-term usage trends
+- Built-in current-calendar-year activity heatmap for observing long-term usage trends
 - Supports dark / light theme via command-line argument
 - Copy the current view to the clipboard as a share card, with the card also written as a PNG beside your exports and an automatic fallback to a text summary (`Ctrl+S` or `s`)
 - Local model pricing cache with update / clean commands
@@ -287,8 +286,8 @@ Once the program is running, you can quickly navigate pages and time ranges usin
 - `Ctrl+S` or `s` — Copy the current view to the clipboard as a share card, and write it as a PNG beside your exports (`s` is there for terminals that take `Ctrl+S` as XOFF)
 - `e` — Export the current view as CSV and JSON
 - `r` / `R` — Reload the database
-- `f` / `/` — Search within the current page
-- `q` / `Esc` / `Ctrl+C` — Exit the program
+- `f` / `/` — Search within the current page (`Esc` closes it)
+- `q` / `Ctrl+C` — Exit the program
 
 Pages:
 
