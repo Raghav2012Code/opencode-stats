@@ -10,7 +10,7 @@ Data flow: `db::queries::load_app_data` → `analytics::build_snapshot` → `ui:
 
 - Usage counts `assistant` and `compaction` messages (both are billed model calls)
 - Messages count `user` and `assistant` turns; prompts count `user` turns. `compaction` is usage only, never a message or a prompt
-- A turn with no model/provider attached counts toward its session's dominant model/provider; turns in sessions without usage stay overview- and sessions-only
+- A turn counts toward its session's dominant model/provider when its own key has no usage (or none at all); turns in sessions without usage stay overview- and sessions-only, and no row without usage is listed
 - Free models are never filtered out: a model that cost nothing is still a row, and its tokens count towards every total
 - Hermes usage is merged as a second source when its store has `sessions` and `session_model_usage`: usage events and session records only, never messages or prompts; `--no-hermes` disables it, and an unreadable store is a notice in `ImportStats`, not a failed run
 - Pi agent usage is merged as a third source from `~/.pi/agent/sessions` JSONL files: usage events and session records only, never messages or prompts; `--no-pi` disables it, and unreadable files are a notice, not a failed run

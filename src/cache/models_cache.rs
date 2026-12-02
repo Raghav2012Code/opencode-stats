@@ -78,7 +78,9 @@ impl PricingCatalog {
         };
         warnings.extend(overrides.warnings);
         let config = overrides.models;
-        let refresh_needed = cache_is_stale(&cache_path).unwrap_or(true);
+        // A corrupt or empty-but-fresh cache file is useless: force a refresh instead
+        // of waiting out the TTL on a file that will not parse.
+        let refresh_needed = cached.is_empty() || cache_is_stale(&cache_path).unwrap_or(true);
         let availability = if !cached.is_empty() {
             PricingAvailability::Cached
         } else if !config.is_empty() {
@@ -612,6 +614,86 @@ mod tests {
                 && combined_notice.contains("opencode.jsonc"),
             "unexpected combined notice: {combined_notice}"
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fresh_but_corrupt_cache_marks_the_catalog_for_refresh() {
+        // The file exists and is younger than the TTL, but it will not parse: the
+        // dashboard must fetch the remote catalog instead of waiting out the hour.
+        let dir = unique_temp_dir("pricing-corrupt-fresh");
+        let cache_path = dir.join("models.json");
+        fs::write(&cache_path, b"not-json").unwrap();
+
+        let catalog = PricingCatalog::load_with_overrides(
+            cache_path.clone(),
+            opencode_config::PricingOverrides::default(),
+            vec![],
+        );
+
+        assert!(
+            catalog.refresh_needed,
+            "a failed load must force a refresh, not wait out the TTL"
+        );
+        assert_eq!(catalog.availability, PricingAvailability::Empty);
+        assert!(
+            catalog
+                .load_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Failed to load cached pricing")),
+            "the load notice is still reported"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fresh_cache_that_parses_to_no_entries_marks_the_catalog_for_refresh() {
+        let dir = unique_temp_dir("pricing-empty-fresh");
+        let cache_path = dir.join("models.json");
+        fs::write(&cache_path, b"{}").unwrap();
+
+        let catalog = PricingCatalog::load_with_overrides(
+            cache_path.clone(),
+            opencode_config::PricingOverrides::default(),
+            vec![],
+        );
+
+        assert!(
+            catalog.refresh_needed,
+            "an empty catalog must force a refresh"
+        );
+        assert_eq!(catalog.availability, PricingAvailability::Empty);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fresh_cache_with_entries_does_not_mark_the_catalog_for_refresh() {
+        let dir = unique_temp_dir("pricing-fresh-ok");
+        let cache_path = dir.join("models.json");
+        let mut models = BTreeMap::new();
+        models.insert(
+            "openai/gpt-5".to_string(),
+            ModelPricing {
+                input: Decimal::ONE,
+                output: Decimal::new(2, 0),
+                cache_write: Decimal::ONE,
+                cache_read: Decimal::new(1, 1),
+            },
+        );
+        persist_cached_models(&cache_path, &models).unwrap();
+
+        let catalog = PricingCatalog::load_with_overrides(
+            cache_path.clone(),
+            opencode_config::PricingOverrides::default(),
+            vec![],
+        );
+
+        assert!(!catalog.refresh_needed);
+        assert_eq!(catalog.availability, PricingAvailability::Cached);
+        assert!(catalog.load_notice.is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

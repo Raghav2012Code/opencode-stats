@@ -135,7 +135,7 @@ fn model_message_key(message: &MessageRecord) -> Option<String> {
 }
 
 fn provider_message_key(message: &MessageRecord) -> Option<String> {
-    // Absent providers fall back to the session's dominant provider in
+    // Absent or usage-less providers fall back to the session's dominant provider in
     // [`build_rows`]; only events without a provider make an "unknown" row.
     message.provider_id.clone()
 }
@@ -150,8 +150,9 @@ fn build_rows(
 ) -> Vec<UsageRow> {
     let mut grouped = BTreeMap::<String, UsageAccumulator>::new();
 
-    // A turn with no key attached (modern user turns carry neither model nor provider)
-    // belongs to its session's dominant key, so the rows still sum to the overview.
+    // A turn belongs to a listed row only through that row's usage: a key with no
+    // billed event (an aborted call's model, say) opens no zero-token row, and its
+    // turns follow the session's dominant key, so the rows still sum to the overview.
     // A session with no events has no dominant key, and its turns stay out.
     let mut session_tokens = BTreeMap::<&str, BTreeMap<String, u64>>::new();
     for event in events {
@@ -162,6 +163,11 @@ fn build_rows(
             .or_default();
         *total = total.saturating_add(event.tokens.total());
     }
+    // Every event carries tokens, so these are exactly the usage-bearing keys.
+    let usage_keys = session_tokens
+        .values()
+        .flat_map(|totals| totals.keys().cloned())
+        .collect::<BTreeSet<String>>();
     let session_dominant = session_tokens
         .into_iter()
         .filter_map(|(session, totals)| {
@@ -179,8 +185,9 @@ fn build_rows(
 
     for message in messages {
         let key = match message_key(message) {
-            Some(key) => key,
-            None => match session_dominant.get(message.session_id.as_str()) {
+            Some(key) if usage_keys.contains(&key) => key,
+            // No key, or a key with no usage: follow the session's dominant row.
+            _ => match session_dominant.get(message.session_id.as_str()) {
                 Some(key) => key.clone(),
                 None => continue,
             },
@@ -881,6 +888,87 @@ mod tests {
         );
 
         assert!(model_rows.is_empty());
+    }
+
+    fn aborted_call(session_id: &str) -> MessageRecord {
+        // An aborted assistant call: a model/provider key that billed nothing.
+        MessageRecord {
+            session_id: session_id.to_string(),
+            role: Some("assistant".to_string()),
+            provider_id: Some("ollama".to_string()),
+            model_id: Some("minicpm5-2b-32k:latest".to_string()),
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn an_aborted_call_opens_no_zero_token_row_and_counts_in_the_dominant_row() {
+        let event = usage_event("openai", "gpt-5", 12);
+        let billed = MessageRecord {
+            session_id: "ses_1".to_string(),
+            role: Some("assistant".to_string()),
+            provider_id: Some("openai".to_string()),
+            model_id: Some("gpt-5".to_string()),
+            created_at: event.created_at,
+        };
+        let aborted = aborted_call("ses_1");
+        let borrowed_events = [&event];
+        let borrowed_messages = [&billed, &aborted];
+        let today = NaiveDate::from_ymd_opt(2026, 3, 12).unwrap();
+        let pricing = empty_pricing();
+
+        let (model_rows, _) = build_model_chart(
+            &borrowed_events,
+            &borrowed_messages,
+            &pricing,
+            TimeRange::All,
+            today,
+            ZeroCostBehavior::KeepZero,
+        );
+        let (provider_rows, _) = build_provider_chart(
+            &borrowed_events,
+            &borrowed_messages,
+            &pricing,
+            TimeRange::All,
+            today,
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert_eq!(model_rows.len(), 1);
+        assert_eq!(model_rows[0].id, "gpt-5");
+        assert_eq!(model_rows[0].messages, 2);
+        assert!(model_rows.iter().all(|row| row.total_tokens > 0));
+        assert_eq!(provider_rows.len(), 1);
+        assert_eq!(provider_rows[0].id, "openai");
+        assert_eq!(provider_rows[0].messages, 2);
+        assert!(provider_rows.iter().all(|row| row.total_tokens > 0));
+    }
+
+    #[test]
+    fn an_aborted_call_in_a_session_without_usage_stays_out_of_the_rows() {
+        let aborted = aborted_call("ses_quiet");
+        let borrowed_messages = [&aborted];
+        let no_events: Vec<&UsageEvent> = Vec::new();
+
+        let (model_rows, _) = build_model_chart(
+            &no_events,
+            &borrowed_messages,
+            &empty_pricing(),
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2026, 3, 12).unwrap(),
+            ZeroCostBehavior::KeepZero,
+        );
+        let (provider_rows, _) = build_provider_chart(
+            &no_events,
+            &borrowed_messages,
+            &empty_pricing(),
+            TimeRange::All,
+            NaiveDate::from_ymd_opt(2026, 3, 12).unwrap(),
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert!(model_rows.is_empty());
+        assert!(provider_rows.is_empty());
     }
 
     fn session_event(

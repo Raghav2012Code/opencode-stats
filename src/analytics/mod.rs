@@ -116,8 +116,9 @@ pub fn build_snapshot_view(
     }
     // The same messages and sessions the list pages count: dated in the range and inside
     // the view, so the overview's totals equal the sums over the model, provider and
-    // session rows. A turn with no model or provider attached counts toward its session's
-    // dominant row; only turns in sessions without usage stay overview- and sessions-only.
+    // session rows. A turn whose model or provider has no usage (or none at all) counts
+    // toward its session's dominant row; only turns in sessions without usage stay
+    // overview- and sessions-only.
     // Compaction digests are usage, not conversation, and are not counted as messages.
     let messages = filtered_messages
         .iter()
@@ -478,6 +479,73 @@ mod tests {
         assert_eq!(snapshot.providers[0].prompts, 3);
         assert_eq!(snapshot.sessions[0].messages, 4);
         assert_eq!(snapshot.sessions[0].prompts, 3);
+    }
+
+    #[test]
+    fn an_aborted_call_is_no_row_and_the_overview_counts_it_for_every_range() {
+        let today = current_local_date();
+        let at = today
+            .and_hms_opt(9, 30, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap();
+        let mut event = event_with("gpt-5", "openai", Some(Decimal::ONE), 10);
+        event.session_id = "ses_1".to_string();
+        event.session_started_at = Some(at);
+        event.created_at = Some(at);
+        event.completed_at = Some(at);
+        let aborted = MessageRecord {
+            session_id: "ses_1".to_string(),
+            role: Some("assistant".to_string()),
+            provider_id: Some("ollama".to_string()),
+            model_id: Some("minicpm5-2b-32k:latest".to_string()),
+            created_at: Some(at),
+        };
+        let data = AppData {
+            events: vec![event],
+            messages: vec![aborted],
+            session_records: Vec::new(),
+            import_stats: ImportStats::default(),
+        };
+
+        for range in [
+            TimeRange::All,
+            TimeRange::Today,
+            TimeRange::Last30Days,
+            TimeRange::Last7Days,
+        ] {
+            let snapshot =
+                build_snapshot(&data, &empty_catalog(), range, ZeroCostBehavior::KeepZero);
+
+            assert_eq!(
+                snapshot.overview.models_used,
+                snapshot.models.len(),
+                "models used equals the model rows ({range:?})"
+            );
+            assert_eq!(snapshot.models.len(), 1, "the aborted model is no row");
+            assert_eq!(snapshot.models[0].id, "gpt-5");
+            assert!(
+                snapshot.models.iter().all(|row| row.total_tokens > 0),
+                "rows are usage-bearing only ({range:?})"
+            );
+            assert!(
+                snapshot.providers.iter().all(|row| row.total_tokens > 0),
+                "provider rows are usage-bearing only ({range:?})"
+            );
+            assert!(
+                !snapshot.providers.iter().any(|row| row.id == "ollama"),
+                "the aborted provider is no row ({range:?})"
+            );
+            assert_eq!(
+                snapshot.models[0].messages, 1,
+                "the aborted turn counts in the dominant row"
+            );
+            assert_eq!(
+                snapshot.providers[0].messages, 1,
+                "the aborted turn counts in the dominant provider row"
+            );
+            assert_eq!(snapshot.overview.messages, 1);
+        }
     }
 
     #[test]
