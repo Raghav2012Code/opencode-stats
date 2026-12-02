@@ -2486,6 +2486,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "toml",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

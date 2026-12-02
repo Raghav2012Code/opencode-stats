@@ -7,6 +7,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::analytics::AnalyticsSnapshot;
@@ -149,10 +150,12 @@ fn filter_indices(query: &str, haystacks: &[Utf32String], candidates: &[usize]) 
     results.into_iter().map(|(i, _)| i).collect()
 }
 
-/// Highlight byte ranges of `text` matched by `patterns`. Nucleo reports char
-/// positions, but spans slice bytes: the char ranges are translated through one
-/// `char_indices` walk, so a match inside a CJK title can never land off a
-/// boundary and panic the frame.
+/// Highlight byte ranges of `text` matched by `patterns`. Nucleo indexes a
+/// non-ASCII haystack one character per extended grapheme cluster, so it reports
+/// grapheme positions: they are translated through one `grapheme_indices` walk, the
+/// same segmentation the matcher used. A matched grapheme then covers its whole
+/// byte range, accents and emoji sequences included, and a position outside the
+/// text is dropped instead of panicking the frame.
 fn highlight_byte_ranges(
     patterns: &[Pattern],
     haystack: nucleo_matcher::Utf32Str<'_>,
@@ -176,34 +179,39 @@ fn highlight_byte_ranges(
     if positions.is_empty() {
         return Vec::new();
     }
-    let mut char_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut grapheme_ranges: Vec<(u32, u32)> = Vec::new();
     let mut start = positions[0];
     let mut end = start + 1;
     for &pos in &positions[1..] {
         if pos == end {
             end = pos + 1;
         } else {
-            char_ranges.push((start, end));
+            grapheme_ranges.push((start, end));
             start = pos;
             end = pos + 1;
         }
     }
-    char_ranges.push((start, end));
+    grapheme_ranges.push((start, end));
 
     if text.is_ascii() {
-        return char_ranges
+        return grapheme_ranges
             .into_iter()
             .map(|(start, end)| (start as usize, end as usize))
             .collect();
     }
     let byte_offsets: Vec<usize> = text
-        .char_indices()
+        .grapheme_indices(true)
         .map(|(byte, _)| byte)
         .chain(std::iter::once(text.len()))
         .collect();
-    char_ranges
+    grapheme_ranges
         .into_iter()
-        .map(|(start, end)| (byte_offsets[start as usize], byte_offsets[end as usize]))
+        .filter_map(|(start, end)| {
+            Some((
+                *byte_offsets.get(start as usize)?,
+                *byte_offsets.get(end as usize)?,
+            ))
+        })
         .collect()
 }
 
@@ -1024,6 +1032,35 @@ mod tests {
             search.cached_highlight(1, "修复登录页面的布局问题"),
             vec![(0, 6)]
         );
+    }
+
+    #[test]
+    fn highlight_skips_a_decomposed_accent_to_cover_the_matched_letter() {
+        // 'e' + combining acute is one grapheme, two code points: the matcher
+        // reports grapheme positions, so the '1' must start after the accent's bytes.
+        let title = "e\u{301}1";
+        let mut search = super::SearchState::new(vec![title.to_string()], 0);
+        search.query = "1".to_string();
+        search.update_filter();
+        assert_eq!(search.cached_highlight(0, title), vec![(3, 4)]);
+
+        // The precomposed form is one code point and keeps its old range.
+        let precomposed = "é1";
+        let mut search = super::SearchState::new(vec![precomposed.to_string()], 0);
+        search.query = "1".to_string();
+        search.update_filter();
+        assert_eq!(search.cached_highlight(0, precomposed), vec![(2, 3)]);
+    }
+
+    #[test]
+    fn highlight_covers_an_emoji_zwj_sequence_as_one_grapheme() {
+        let title = "\u{1F469}\u{200d}\u{1F4BB} fix";
+        let mut search = super::SearchState::new(vec![title.to_string()], 0);
+        search.query = "fix".to_string();
+        search.update_filter();
+        // The woman-technologist sequence takes bytes 0..7; " fix" then starts the
+        // matched text at byte 12.
+        assert_eq!(search.cached_highlight(0, title), vec![(12, 15)]);
     }
 
     #[test]

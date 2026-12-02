@@ -42,6 +42,7 @@ tokio = { version = "1.52.3", features = [
 ] }
 terminal-light = "1.8.0"
 nucleo-matcher = "0.3"
+unicode-segmentation = "1.12"
 unicode-width = "0.2.2"
 futures = "0.3.32"
 clap_complete = "4.6.5"
