@@ -163,9 +163,11 @@ oc-stats stats --range today --format line
 oc-stats stats --range 7d --format json --out usage-week.json
 ```
 
-**An export where you are working.** In the TUI, `e` drops timestamped CSV and
-JSON files into the working directory, built from the same snapshot the screen
-shows — including any active `[view]` filter.
+**An export to your downloads.** In the TUI, `e` drops timestamped CSV and JSON
+files into `<Downloads>/oc-stats`, built from the same snapshot the screen shows —
+including any active `[view]` filter. Without a downloads folder it falls back to
+`<local data>/oc-stats/exports`, then `<cache>/oc-stats/exports`, then
+`<temp>/oc-stats/exports`.
 
 **One run against a bright terminal**, without touching the config:
 
