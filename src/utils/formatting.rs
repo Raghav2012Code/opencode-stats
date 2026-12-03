@@ -2,13 +2,32 @@ use rust_decimal::Decimal;
 
 use crate::utils::pricing::PriceSummary;
 
+// At 999.95 the scaled figure rounds to four significant digits (1000.0) at the
+// current unit, so it must promote to the next unit instead.
+const PROMOTE_AT: f64 = 999.95;
+
 pub fn format_tokens(value: u64) -> String {
-    match value {
-        0..=999 => value.to_string(),
-        1_000..=999_999 => format!("{:.2}K", value as f64 / 1_000.0),
-        1_000_000..=999_999_999 => format!("{:.2}M", value as f64 / 1_000_000.0),
-        _ => format!("{:.2}B", value as f64 / 1_000_000_000.0),
+    let value = value as f64;
+    let (mut divisor, mut suffix) = if value >= 1_000_000_000.0 {
+        (1_000_000_000.0, "B")
+    } else if value >= 1_000_000.0 {
+        (1_000_000.0, "M")
+    } else if value >= 1_000.0 {
+        (1_000.0, "K")
+    } else {
+        return value.to_string();
+    };
+    // A figure that would round to four digits at the current unit promotes to the next.
+    // B is the largest unit, so it never promotes.
+    if value / divisor >= PROMOTE_AT {
+        let (next_divisor, next_suffix) = match suffix {
+            "K" => (1_000_000.0, "M"),
+            _ => (1_000_000_000.0, "B"),
+        };
+        divisor = next_divisor;
+        suffix = next_suffix;
     }
+    format!("{:.2}{}", value / divisor, suffix)
 }
 
 pub fn format_usd_precise(value: Decimal) -> String {
@@ -145,6 +164,28 @@ mod tests {
     use super::{format_duration, format_price_summary, format_usd_precise};
     use crate::utils::pricing::PriceSummary;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn token_figures_promote_when_they_round_to_four_digits() {
+        // Existing non-boundary formats stay unchanged.
+        assert_eq!(super::format_tokens(0), "0");
+        assert_eq!(super::format_tokens(1_000), "1.00K");
+        assert_eq!(super::format_tokens(1_500_000), "1.50M");
+
+        // K -> M rollover boundaries.
+        assert_eq!(super::format_tokens(999_949), "999.95K");
+        assert_eq!(super::format_tokens(999_950), "1.00M");
+        assert_eq!(super::format_tokens(999_999), "1.00M");
+
+        // M -> B rollover boundaries.
+        assert_eq!(super::format_tokens(999_949_999), "999.95M");
+        assert_eq!(super::format_tokens(999_950_000), "1.00B");
+        assert_eq!(super::format_tokens(999_999_999), "1.00B");
+
+        // B is the largest unit, so it never promotes.
+        assert_eq!(super::format_tokens(999_949_999_999), "999.95B");
+        assert_eq!(super::format_tokens(999_999_999_999), "1000.00B");
+    }
 
     #[test]
     fn tiny_nonzero_costs_never_render_as_zero() {

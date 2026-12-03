@@ -620,7 +620,7 @@ pub fn format_tick_label(value: f64) -> String {
     if !value.is_finite() || value == 0.0 {
         return "0".to_string();
     }
-    let (divisor, suffix) = if value >= 1_000_000_000.0 {
+    let (mut divisor, mut suffix) = if value >= 1_000_000_000.0 {
         (1_000_000_000.0, "B")
     } else if value >= 1_000_000.0 {
         (1_000_000.0, "M")
@@ -629,6 +629,18 @@ pub fn format_tick_label(value: f64) -> String {
     } else {
         (1.0, "")
     };
+    // A tick that would round to 1000 at the current unit promotes to the next.
+    while value / divisor >= 999.95 {
+        let (next_divisor, next_suffix) = match suffix {
+            "K" => (1_000_000.0, "M"),
+            "M" => (1_000_000_000.0, "B"),
+            "B" => (1_000_000_000_000.0, "T"),
+            // There is no unit above T, so a tick that large stays as-is.
+            _ => break,
+        };
+        divisor = next_divisor;
+        suffix = next_suffix;
+    }
     format_scaled_tick(value / divisor, suffix)
 }
 
@@ -1299,6 +1311,16 @@ mod tests {
         assert_eq!(super::format_tick_label(1_500_000_000.0), "1.5B");
         assert_eq!(super::format_tick_label(2_000_000_000.0), "2B");
         assert_eq!(super::format_tick_label(150_000_000_000.0), "150B");
+    }
+
+    #[test]
+    fn tick_labels_promote_when_they_round_to_1000() {
+        assert_eq!(super::format_tick_label(999_949_999.0), "999.95M");
+        assert_eq!(super::format_tick_label(999_950_000.0), "1B");
+        assert_eq!(super::format_tick_label(999_999_999.0), "1B");
+        assert_eq!(super::format_tick_label(999_949_999_999.0), "999.95B");
+        assert_eq!(super::format_tick_label(999_950_000_000.0), "1T");
+        assert_eq!(super::format_tick_label(2_500_000_000_000.0), "2.5T");
     }
 
     #[test]
