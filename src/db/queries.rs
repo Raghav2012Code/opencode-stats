@@ -37,8 +37,11 @@ pub fn load_app_data(options: &InputOptions) -> Result<AppData> {
     let mut data = match usage_cache::load(&db_path) {
         Some(data) => data,
         None => {
+            // Stamp the state this read starts from, never the one it ends at: a write
+            // that lands mid-read must leave the cache stale, not stamp older rows current.
+            let signature = usage_cache::signature(&db_path);
             let data = load_from_sqlite(&db_path)?;
-            usage_cache::store(&db_path, &data);
+            usage_cache::store(signature, &data);
             data
         }
     };
@@ -89,7 +92,9 @@ fn load_from_connection(
     conn: &rusqlite::Connection,
     after_sessions: Option<&dyn Fn()>,
 ) -> Result<AppData> {
-    let tx = conn.unchecked_transaction().map_err(Error::database_query)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(Error::database_query)?;
     let schema = detect_schema(&tx)?;
 
     let mut session_stmt = tx
@@ -978,7 +983,12 @@ mod tests {
         drop(conn);
         let fresh = load_from_sqlite(&db_path).unwrap();
         assert_eq!(fresh.import_stats.skipped_sqlite_messages, 0);
-        assert!(fresh.events.iter().any(|event| event.session_id == "ses_late"));
+        assert!(
+            fresh
+                .events
+                .iter()
+                .any(|event| event.session_id == "ses_late")
+        );
 
         drop(writer);
         let _ = fs::remove_file(db_path);
