@@ -37,8 +37,11 @@ pub fn load_app_data(options: &InputOptions) -> Result<AppData> {
     let mut data = match usage_cache::load(&db_path) {
         Some(data) => data,
         None => {
+            // Stamp the state this read starts from, never the one it ends at: a write
+            // that lands mid-read must leave the cache stale, not stamp older rows current.
+            let signature = usage_cache::signature(&db_path);
             let data = load_from_sqlite(&db_path)?;
-            usage_cache::store(&db_path, &data);
+            usage_cache::store(signature, &data);
             data
         }
     };
@@ -78,9 +81,23 @@ fn merge_pi(data: &mut AppData, dir: &Path) {
 
 pub fn load_from_sqlite(db_path: &Path) -> Result<AppData> {
     let conn = open_database(db_path)?;
-    let schema = detect_schema(&conn)?;
+    load_from_connection(&conn, None)
+}
 
-    let mut session_stmt = conn
+/// Every table is read inside one transaction, so the session lookup and the message rows
+/// describe a single database state even while OpenCode writes. Without it a session
+/// created between the two reads is missing from the lookup and its messages look orphaned.
+/// `after_sessions` is a test seam that runs between the two reads.
+fn load_from_connection(
+    conn: &rusqlite::Connection,
+    after_sessions: Option<&dyn Fn()>,
+) -> Result<AppData> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(Error::database_query)?;
+    let schema = detect_schema(&tx)?;
+
+    let mut session_stmt = tx
         .prepare(sessions_sql(schema))
         .map_err(Error::database_query)?;
 
@@ -111,12 +128,18 @@ pub fn load_from_sqlite(db_path: &Path) -> Result<AppData> {
     for session in sessions_iter {
         sessions.push(session.map_err(Error::database_query)?);
     }
+    drop(session_stmt);
+
+    if let Some(after_sessions) = after_sessions {
+        after_sessions();
+    }
 
     let session_lookup = sessions
         .iter()
         .map(|session| (session.id.as_str(), session))
         .collect::<BTreeMap<_, _>>();
-    let sqlite_messages = load_messages_sqlite(&conn, &session_lookup, schema)?;
+    let sqlite_messages = load_messages_sqlite(&tx, &session_lookup, schema)?;
+    tx.commit().map_err(Error::database_query)?;
 
     let mut all_events = Vec::new();
     let mut all_messages = Vec::new();
@@ -890,6 +913,84 @@ mod tests {
         assert_eq!(data.messages.len(), 1);
         assert_eq!(data.events.len(), 1);
 
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn a_session_written_between_the_reads_is_not_skipped() {
+        let db_path = unique_temp_path("snapshot", ".db");
+        // WAL, like the real database: a writer must be able to commit while the read
+        // transaction is open. The first writer stays alive so its sidecar does too.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT, worktree TEXT);
+                 CREATE TABLE session (
+                     id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                     time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+                 );
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+                 INSERT INTO project (id, name, worktree) VALUES ('proj_1', 'demo', '/tmp/demo');
+                 INSERT INTO session (id, project_id, title, time_created, time_updated)
+                     VALUES ('ses_keep', 'proj_1', 'Before', 1710000000000, 1710000001000);",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO message (id, session_id, data) VALUES ('msg_keep', 'ses_keep', ?1)",
+                [r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","tokens":{"input":10,"output":20}}"#],
+            )
+            .unwrap();
+
+        // A second connection writes a session and its message after the sessions were read.
+        let late_path = db_path.clone();
+        let write_late = move || {
+            let writer = Connection::open(&late_path).unwrap();
+            writer
+                .execute_batch(
+                    "INSERT INTO session (id, project_id, title, time_created, time_updated)
+                         VALUES ('ses_late', 'proj_1', 'During', 1710000002000, 1710000003000);
+                     INSERT INTO message (id, session_id, data) VALUES ('msg_late', 'ses_late',
+                         '{\"role\":\"assistant\",\"providerID\":\"openai\",\"modelID\":\"gpt-5\",\"tokens\":{\"input\":5,\"output\":5}}');",
+                )
+                .unwrap();
+        };
+
+        let conn = super::open_database(&db_path).unwrap();
+        let data = super::load_from_connection(&conn, Some(&write_late)).unwrap();
+
+        assert_eq!(
+            data.import_stats.skipped_sqlite_messages, 0,
+            "a session created during the read must not orphan its message"
+        );
+        assert_eq!(data.events.len(), 1);
+        assert_eq!(data.events[0].session_id, "ses_keep");
+        assert!(
+            data.session_records
+                .iter()
+                .any(|session| session.session_id == "ses_keep")
+        );
+        assert!(
+            !data
+                .session_records
+                .iter()
+                .any(|session| session.session_id == "ses_late"),
+            "the later write belongs to the next snapshot"
+        );
+
+        // The next read starts after the write, so it sees the new session and message.
+        drop(conn);
+        let fresh = load_from_sqlite(&db_path).unwrap();
+        assert_eq!(fresh.import_stats.skipped_sqlite_messages, 0);
+        assert!(
+            fresh
+                .events
+                .iter()
+                .any(|event| event.session_id == "ses_late")
+        );
+
+        drop(writer);
         let _ = fs::remove_file(db_path);
     }
 

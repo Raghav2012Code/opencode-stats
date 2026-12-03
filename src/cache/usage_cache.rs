@@ -21,19 +21,21 @@ use crate::db::models::{AppData, ImportStats, MessageRecord, SessionRecord, Usag
 use crate::db::queries::parser_threads;
 
 /// Bump when `AppData`'s shape changes: an older file then misses instead of failing.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 const CACHE_FILE: &str = "usage-cache.jsonl";
 
 /// What the rows were read from. The database is live and in WAL mode, so a write moves the
 /// length or mtime of the sidecar long before it touches the main file: both are the key.
+/// Mtime is kept at the finest the filesystem reports: a same-length write can land inside
+/// one millisecond.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Signature {
+pub struct Signature {
     path: String,
     main_len: u64,
-    main_modified_ms: u64,
+    main_modified_ns: u64,
     wal_len: u64,
-    wal_modified_ms: u64,
+    wal_modified_ns: u64,
 }
 
 /// The first line: what the rest of the file was read from, and how much of it to expect.
@@ -82,15 +84,17 @@ pub fn load(database: &Path) -> Option<AppData> {
     load_at(&default_cache_path()?, database)
 }
 
-/// Replaces the cached rows. A failure loses nothing but the shortcut.
-pub fn store(database: &Path, data: &AppData) {
+/// The state the rows were read from, captured before the read starts. A write that lands
+/// during the read then keeps the cache under the older key, so the next launch misses
+/// instead of stamping stale rows as current.
+pub fn store(signature: Signature, data: &AppData) {
     if let Some(path) = default_cache_path() {
-        store_at(&path, database, data);
+        store_at(&path, signature, data);
     }
 }
 
 fn load_at(cache_path: &Path, database: &Path) -> Option<AppData> {
-    let signature = signature(database)?;
+    let signature = signature(database);
     let bytes = fs::read(cache_path).ok()?;
     let newline = bytes.iter().position(|byte| *byte == b'\n')?;
     let header: Header = serde_json::from_slice(&bytes[..newline]).ok()?;
@@ -115,10 +119,7 @@ fn load_at(cache_path: &Path, database: &Path) -> Option<AppData> {
     })
 }
 
-fn store_at(cache_path: &Path, database: &Path, data: &AppData) {
-    let Some(signature) = signature(database) else {
-        return;
-    };
+fn store_at(cache_path: &Path, signature: Signature, data: &AppData) {
     let Some(parent) = cache_path.parent() else {
         return;
     };
@@ -233,16 +234,16 @@ fn default_cache_path() -> Option<PathBuf> {
     Some(dirs::cache_dir()?.join("oc-stats").join(CACHE_FILE))
 }
 
-fn signature(database: &Path) -> Option<Signature> {
-    let (main_len, main_modified_ms) = stamp(database);
-    let (wal_len, wal_modified_ms) = stamp(&wal_path(database));
-    Some(Signature {
+pub(crate) fn signature(database: &Path) -> Signature {
+    let (main_len, main_modified_ns) = stamp(database);
+    let (wal_len, wal_modified_ns) = stamp(&wal_path(database));
+    Signature {
         path: database.display().to_string(),
         main_len,
-        main_modified_ms,
+        main_modified_ns,
         wal_len,
-        wal_modified_ms,
-    })
+        wal_modified_ns,
+    }
 }
 
 /// SQLite's write-ahead log beside the database: `<file>-wal`.
@@ -252,27 +253,28 @@ fn wal_path(database: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `(len, mtime in ms)`, both zero when the file is absent: an added or removed log is a
-/// change like any other.
+/// `(len, mtime in nanoseconds)`, both zero when the file is absent: an added or removed
+/// log is a change like any other.
 fn stamp(path: &Path) -> (u64, u64) {
     let Ok(metadata) = fs::metadata(path) else {
         return (0, 0);
     };
-    let modified_ms = metadata
+    let modified_ns = metadata
         .modified()
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_millis() as u64)
+        .map(|elapsed| elapsed.as_nanos() as u64)
         .unwrap_or(0);
-    (metadata.len(), modified_ms)
+    (metadata.len(), modified_ns)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load_at, store_at};
+    use super::{load_at, signature, store_at};
     use crate::db::models::{
         AppData, ImportStats, MessageRecord, SessionRecord, TokenUsage, UsageEvent,
     };
+    use crate::db::queries::load_from_sqlite;
     use crate::test_support::unique_temp_dir;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -332,7 +334,7 @@ mod tests {
         let cache = dir.join("usage-cache.jsonl");
         let data = sample_data();
 
-        store_at(&cache, &database, &data);
+        store_at(&cache, signature(&database), &data);
         let loaded = load_at(&cache, &database).expect("an unchanged database is a hit");
 
         assert_eq!(loaded.events.len(), 40);
@@ -352,7 +354,7 @@ mod tests {
         let database = database_file(&dir);
         let cache = dir.join("usage-cache.jsonl");
 
-        store_at(&cache, &database, &sample_data());
+        store_at(&cache, signature(&database), &sample_data());
         // A later write, even with the same length, must invalidate: the WAL moves too.
         fs::File::options()
             .write(true)
@@ -369,6 +371,80 @@ mod tests {
     }
 
     #[test]
+    fn a_write_after_the_read_makes_the_stored_cache_a_miss() {
+        let dir = unique_temp_dir("usage-cache-mid-read");
+        let database = dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT, worktree TEXT);
+             CREATE TABLE session (
+                 id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                 time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+             );
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+             INSERT INTO project VALUES ('proj_1', 'demo', '/tmp/demo');
+             INSERT INTO session (id, project_id, title, time_created, time_updated)
+                 VALUES ('ses_1', 'proj_1', 'Demo', 1710000000000, 1710000001000);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, data) VALUES ('msg_1', 'ses_1', ?1)",
+            [r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","tokens":{"input":10,"output":20}}"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        // The stamp is taken before the read, as the load path does.
+        let stamp = signature(&database);
+        let rows = load_from_sqlite(&database).unwrap();
+        assert_eq!(rows.events.len(), 1);
+
+        // A write arrives after the rows were read.
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, data) VALUES ('msg_2', 'ses_1', ?1)",
+            [r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","tokens":{"input":5,"output":5}}"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let cache = dir.join("usage-cache.jsonl");
+        store_at(&cache, stamp, &rows);
+        assert!(
+            load_at(&cache, &database).is_none(),
+            "rows read before a write must not be stamped as current"
+        );
+
+        // The next read includes the row the false hit would have hidden.
+        let fresh = load_from_sqlite(&database).unwrap();
+        assert_eq!(fresh.events.len(), 2);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_write_below_one_millisecond_is_a_miss() {
+        let dir = unique_temp_dir("usage-cache-sub-ms");
+        let database = database_file(&dir);
+        let cache = dir.join("usage-cache.jsonl");
+        store_at(&cache, signature(&database), &sample_data());
+
+        let base = fs::metadata(&database).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_micros(500))
+            .unwrap();
+
+        assert!(
+            load_at(&cache, &database).is_none(),
+            "an mtime difference below one millisecond must still invalidate"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_corrupt_truncated_or_absent_cache_is_a_miss() {
         let dir = unique_temp_dir("usage-cache-junk");
         let database = database_file(&dir);
@@ -379,7 +455,7 @@ mod tests {
         fs::write(&cache, b"not json").unwrap();
         assert!(load_at(&cache, &database).is_none(), "junk is a miss");
 
-        store_at(&cache, &database, &sample_data());
+        store_at(&cache, signature(&database), &sample_data());
         let whole = fs::read(&cache).unwrap();
         fs::write(&cache, &whole[..whole.len() / 2]).unwrap();
         assert!(
@@ -396,7 +472,7 @@ mod tests {
         let database = database_file(&dir);
         let cache = dir.join("usage-cache.jsonl");
 
-        store_at(&cache, &database, &sample_data());
+        store_at(&cache, signature(&database), &sample_data());
         assert!(load_at(&cache, &database).is_some());
 
         // The log appearing is a change in the source, so the key no longer matches.
